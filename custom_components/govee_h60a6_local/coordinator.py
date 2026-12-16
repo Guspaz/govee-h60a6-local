@@ -46,6 +46,9 @@ from .zone_stream import GoveeZoneStreamer
 
 _LOGGER = logging.getLogger(__name__)
 
+# Consecutive failed devStatus polls before entities go unavailable
+POLL_MISSES_BEFORE_UNAVAILABLE = 3
+
 
 def _compute_local_effect_rgb(effect: str, phase: float) -> tuple[int, int, int]:
     """Compute the RGB color for a local software effect at a given phase (seconds)."""
@@ -117,6 +120,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self._effect_task: asyncio.Task[None] | None = None
         self._transition_task: asyncio.Task[None] | None = None
         self._segments_initialized: bool = False
+        self._missed_polls = 0
         self.zone_stream = GoveeZoneStreamer(hass, client, self.state)
         self.scenes: dict[str, GoveeScene] = (
             dict(scenes) if scenes is not None else load_h60a6_scenes()
@@ -147,10 +151,21 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         try:
             status = await self.client.async_get_status()
         except GoveeTransportError as err:
+            self._missed_polls += 1
             self.state.active_transport = self.client.active_transport
             self.state.last_error = str(err)
+            if self._missed_polls < POLL_MISSES_BEFORE_UNAVAILABLE:
+                # H60A6 occasionally ignores a single devStatus; don't flap unavailable
+                _LOGGER.debug(
+                    "devStatus missed (%d/%d): %s",
+                    self._missed_polls,
+                    POLL_MISSES_BEFORE_UNAVAILABLE,
+                    err,
+                )
+                return self.state
             self.state.available = False
             raise UpdateFailed(str(err)) from err
+        self._missed_polls = 0
 
         keep_panel_off = (
             status is not None
@@ -497,6 +512,10 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         async with self.zone_stream.lock:
             await self.client.async_turn(False)
             self.state.is_on = False
+            if self._use_zone_stream:
+                # The light may still be in stream mode unknown to us (e.g. after an HA
+                # restart), which makes it ignore color/brightness after the next power-on.
+                self.zone_stream.device_streaming = True
             await self.zone_stream.async_stop()
         self._notify_state()
 
@@ -1087,7 +1106,11 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             return
         center = self.state.segments[MAIN_CENTER_SEGMENT - 1]
         async with self.zone_stream.lock:
-            if not (self.zone_stream.active or not center.is_on):
+            if not (
+                self.zone_stream.active
+                or self.zone_stream.device_streaming
+                or not center.is_on
+            ):
                 return
             await self.zone_stream.async_stop()
             center.is_on = True
@@ -1116,11 +1139,12 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                 async with self.zone_stream.lock:
                     await self.zone_stream.async_stop(send_disable=False)
             return False
-        # A wall-switch power cut shows up as failed polls (unavailable), not as off
+        # Only a real outage (unavailable) counts as a wall-switch power cycle, not a missed poll
         if (not self.state.is_on or not self.state.available) and not first_poll:
-            # Turned on elsewhere (Govee app / wall switch): the panel is lit again
+            # Turned on elsewhere (Govee app / wall switch): the panel is lit again.
+            # Leave stream mode too, in case the light wasn't actually power-cycled.
             async with self.zone_stream.lock:
-                await self.zone_stream.async_stop(send_disable=False)
+                await self.zone_stream.async_stop()
             center.is_on = True
             return False
         if (

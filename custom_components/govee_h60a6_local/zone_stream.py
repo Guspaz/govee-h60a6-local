@@ -54,6 +54,9 @@ class GoveeZoneStreamer:
         self.client = client
         self.state = state
         self.active = False
+        # The light stays in stream mode (ignoring some colorwc right after power-on)
+        # until told otherwise, even after frames stop; tracked separately from `active`.
+        self.device_streaming = False
         # False until the first devStatus poll, so a restart can resume a dark panel
         self.polled = False
         # Held by callers around stream start/stop sequences so concurrent service
@@ -66,6 +69,7 @@ class GoveeZoneStreamer:
         if not self.active:
             await self.client.async_set_razer_mode(True)
             self.active = True
+            self.device_streaming = True
             self._start_keepalive()
         await self._async_send_frame()
 
@@ -78,13 +82,14 @@ class GoveeZoneStreamer:
             except asyncio.CancelledError:
                 pass
         self._keepalive_task = None
-        if self.active:
-            self.active = False
-            if send_disable:
-                try:
-                    await self.client.async_set_razer_mode(False)
-                except Exception as err:
-                    _LOGGER.debug("Failed to disable H60A6 zone stream: %s", err)
+        self.active = False
+        if send_disable and self.device_streaming:
+            try:
+                await self.client.async_set_razer_mode(False)
+            except Exception as err:
+                _LOGGER.debug("Failed to disable H60A6 zone stream: %s", err)
+            else:
+                self.device_streaming = False
 
     async def _async_send_frame(self) -> None:
         await self.client.async_send_razer_colors(

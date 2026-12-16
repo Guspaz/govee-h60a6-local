@@ -876,18 +876,45 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(center_light.is_on)
         self.assertFalse(coord.zone_stream.active)
 
-        # 10. Wall-switch power cycle (polls fail, then succeed) also relights the panel
+        # 10. A single missed poll keeps the light available and Main Center off
         from homeassistant.helpers.update_coordinator import UpdateFailed
 
         await center_light.async_turn_off()
         self.assertTrue(coord.zone_stream.active)
         self.mock_device.drop_packets = True
-        with self.assertRaises(UpdateFailed):
-            await coord.async_request_refresh()
+        await coord.async_request_refresh()
+        self.assertTrue(main_light.available)
         self.mock_device.drop_packets = False
         await coord.async_request_refresh()
+        self.assertFalse(center_light.is_on)
+        self.assertTrue(coord.zone_stream.active)
+
+        # Wall-switch power cycle (an outage long enough to go unavailable) relights the panel
+        self.mock_device.drop_packets = True
+        await coord.async_request_refresh()
+        await coord.async_request_refresh()
+        with self.assertRaises(UpdateFailed):
+            await coord.async_request_refresh()
+        self.assertFalse(main_light.available)
+        self.mock_device.drop_packets = False
+        self.mock_device.received_commands.clear()
+        await coord.async_request_refresh()
+        await asyncio.sleep(0.05)
         self.assertTrue(center_light.is_on)
         self.assertFalse(coord.zone_stream.active)
+        # ...and tells the light to leave stream mode, in case it wasn't really power-cycled
+        self.assertIn(("razer_off", None), sent())
+
+        # 10b. If streaming ended without the light being told, turning off still ends it
+        await center_light.async_turn_off()
+        await coord.zone_stream.async_stop(send_disable=False)
+        coord.state.segments[12].is_on = True
+        await asyncio.sleep(0.05)
+        self.mock_device.received_commands.clear()
+        await main_light.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.assertEqual(sent(), [("turn", 0), ("turn", 0), ("razer_off", None)])
+        self.assertFalse(coord.zone_stream.device_streaming)
 
         # 11. Ring-only from off sends color/brightness twice (the light sometimes ignores the first)
         await main_light.async_turn_off()
