@@ -46,7 +46,7 @@ class GoveeDeviceStatus:
     is_on: bool
     brightness: int  # 1..100
     rgb: tuple[int, int, int]
-    color_temp_kelvin: int  # 0 when in RGB mode, otherwise 2200..6500
+    color_temp_kelvin: int  # 0 when in RGB mode, otherwise 2700..6500
 
 
 @dataclass
@@ -55,7 +55,7 @@ class GoveeBleStatus:
 
     is_on: bool
     brightness: int  # 1..100
-    color_temp_kelvin: int  # 0 when in RGB/scene mode, otherwise 2200..6500
+    color_temp_kelvin: int  # 0 when in RGB/scene mode, otherwise 2700..6500
     rgb: tuple[int, int, int]
     scene_code: int | None = None
     ring_segments: list[tuple[int, tuple[int, int, int]]] = field(default_factory=list)
@@ -70,7 +70,7 @@ class SegmentState:
     is_on: bool = True
     brightness: int = 100  # 0..100
     rgb: tuple[int, int, int] = (255, 255, 255)
-    color_temp_kelvin: int = 0  # 0 = RGB mode, 2200..6500 = dedicated white channel
+    color_temp_kelvin: int = 0  # 0 = RGB mode, 2700..6500 = dedicated white channel
 
 
 @dataclass

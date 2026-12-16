@@ -20,12 +20,12 @@ No Govee Cloud account, API key, or internet access is required at runtime.
   - On / Off
   - Brightness (`1%–100%`)
   - Full RGB color wheel (`colorwc` over Wi-Fi / `33 05 15 01` mask `0x1FFF` over BLE)
-  - Tunable Warm-to-Cool White (`2200K–6500K`) using dedicated WW/CW LEDs (`colorwc` over Wi-Fi / `33 05 15 01` over BLE)
+  - Tunable Warm-to-Cool White (`2700K–6500K`) using dedicated WW/CW LEDs (`colorwc` over Wi-Fi / `33 05 15 01` over BLE)
   - Smooth software transitions (`transition` parameter)
   - **75 native H60A6 hardware scenes** (bundled offline) + **8 local software dynamic effects** (*Rainbow Flow*, *Aurora Pulse*, *Sunset Drift*, *Ocean Wave*, *Candle Flicker*, *Forest Breeze*, *Cyber Neon*, *Warm Breathing*)
 - **Dual-Zone & Per-Segment Entities (with State Persistence)**
-  - **Main Center** (`light.<name>_main_center`): Dedicated center panel (segment `13`, mask `0x1000`) with full RGB and `2200K–6500K` dedicated WW/CW Kelvin control.
-  - **Ambient Ring** (`light.<name>_ambient_ring`): Backlight halo ring (segments `1–12`, mask `0x0FFF`) with full RGB, `2200K–6500K` Kelvin control, and per-segment color memory across off/on.
+  - **Main Center** (`light.<name>_main_center`): Dedicated center panel (segment `13`, mask `0x1000`) with full RGB and `2700K–6500K` dedicated WW/CW Kelvin control.
+  - **Ambient Ring** (`light.<name>_ambient_ring`): Backlight halo ring (segments `1–12`, mask `0x0FFF`) with full RGB, `2700K–6500K` Kelvin control, and per-segment color memory across off/on.
   - **Ring Segment 1–12** (`light.<name>_ring_segment_1`..`12`): Optional individual RGB entities (enabled via **Configure -> Enable Individual Ring Segments**) using `33 05 15 01` with 16-bit little-endian segment bitmasks.
   - Center, Ring, and Segment entities implement `RestoreEntity` and stay synchronized with whole-light and `devStatus` updates.
 - **Home Assistant Integrations Icon (`brand/`)**

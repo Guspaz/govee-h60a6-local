@@ -86,7 +86,7 @@ def _compute_local_effect_rgb(effect: str, phase: float) -> tuple[int, int, int]
 
     if effect == "Warm Breathing":
         t = (math.sin(phase * 0.5) + 1.0) / 2.0
-        kelvin = round(2200 + t * 1400)
+        kelvin = round(2700 + t * 1400)
         return kelvin_to_rgb(kelvin)
 
     return (255, 255, 255)

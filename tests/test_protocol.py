@@ -78,7 +78,7 @@ class TestGoveeProtocol(unittest.TestCase):
                 }
             },
         )
-        # Clamps out-of-range Kelvin to H60A6 bounds (2200..6500)
+        # Clamps out-of-range Kelvin to H60A6 bounds (2700..6500)
         self.assertEqual(
             json.loads(protocol.build_color_temp_payload(1000))["msg"]["data"][
                 "colorTemInKelvin"
@@ -216,7 +216,7 @@ class TestGoveeProtocol(unittest.TestCase):
         self.assertEqual(protocol.ha_brightness_to_govee(1), 1)
         self.assertEqual(protocol.govee_brightness_to_ha(100), 255)
         self.assertEqual(protocol.govee_brightness_to_ha(50), 128)
-        warm = protocol.kelvin_to_rgb(2200)
+        warm = protocol.kelvin_to_rgb(2700)
         cool = protocol.kelvin_to_rgb(6500)
         self.assertGreater(warm[0], warm[2])  # Warm has more red than blue
         self.assertGreater(cool[2], warm[2])  # Cool has much more blue than warm

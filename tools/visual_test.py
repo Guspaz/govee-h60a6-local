@@ -2,7 +2,7 @@
 """Interactive visual test & protocol verification script for Govee H60A6.
 
 Run against a live H60A6 to visually confirm:
-  1. Core LAN controls (status, power, brightness, RGB, Kelvin 2200K-6500K)
+  1. Core LAN controls (status, power, brightness, RGB, Kelvin 2700K-6500K)
   2. Whether the firmware accepts `ptReal` over Wi-Fi LAN UDP 4003 (or BLE)
   3. Exact Ambient Ring / Dual-Zone segment packet format
   4. Individual segment walk (segments 1..12 + bit 13) and segment brightness
@@ -190,9 +190,9 @@ class VisualTestRunner:
             ),
             (
                 "C9",
-                "Warm White 2200K (colorwc)",
-                "Light switches to very warm white (2200K)",
-                lambda: self._wrap(self.client.async_set_color_temp(2200), "colorwc=2200K"),
+                "Warm White 2700K (colorwc)",
+                "Light switches to very warm white (2700K)",
+                lambda: self._wrap(self.client.async_set_color_temp(2700), "colorwc=2700K"),
             ),
             (
                 "C10",

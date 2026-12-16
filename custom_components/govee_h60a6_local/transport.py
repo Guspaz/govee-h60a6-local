@@ -793,7 +793,7 @@ class GoveeH60A6Client:
         )
 
     async def async_set_color_temp(self, kelvin: int) -> str:
-        """Set white color temperature in Kelvin (2200K..6500K)."""
+        """Set white color temperature in Kelvin (2700K..6500K)."""
         return await self._dispatch(
             build_color_temp_payload(kelvin),
             [build_ble_color_temp_packet(kelvin)],

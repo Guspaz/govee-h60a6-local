@@ -389,7 +389,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_c = sub.add_parser("color", help="Set solid RGB color (#RRGGBB or R,G,B)")
     p_c.add_argument("rgb", type=_parse_rgb)
 
-    p_k = sub.add_parser("kelvin", help="Set white color temperature (2200-6500K)")
+    p_k = sub.add_parser("kelvin", help="Set white color temperature (2700-6500K)")
     p_k.add_argument("kelvin", type=int)
 
     p_seg = sub.add_parser("segment", help="Set segment color (1..12 = ring, 13 = center) via ptReal/BLE")
