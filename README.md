@@ -15,6 +15,7 @@ No Govee Cloud account, API key, or internet access is required at runtime.
   - Uses Govee's local LAN UDP API (`devStatus`, `turn`, `brightness`, `colorwc`, `razer`) for instant main-light control and live state feedback over Wi-Fi.
   - If another Home Assistant integration or add-on (such as `govee_light_local` or `govee2mqtt`) already holds UDP port `4002`, the hub automatically falls back to **`wifi_send_only`** mode on an ephemeral UDP port so all outbound Wi-Fi control commands continue working without failing setup.
   - Because H60A6 firmware ignores `ptReal` segment/ring/scene commands over Wi-Fi UDP `4003`, pairing the light's **Bluetooth MAC address** (via Home Assistant's local Bluetooth adapter or an ESPHome Bluetooth proxy) routes **Main Center**, **Ambient Ring**, **12 ring segments**, and **native scenes/music modes** locally over an encrypted BLE GATT session (`E701`/`E702` handshake with AES-128-ECB + RC4), while keeping main-light controls on Wi-Fi (with automatic BLE fallback if Wi-Fi drops).
+  - **Without Bluetooth**, **Main Center** off still works over Wi-Fi: the integration streams a black local DreamView (`razer`) frame on top of the native color, which blanks only the main panel while the ambient ring keeps its dedicated WW/CW white LEDs (or its RGB color). With the panel off, **Ambient Ring** brightness/color uses native `colorwc`/`brightness` and the panel is re-blanked (Kelvin changes may flash the panel briefly). Turning Main Center back on, or any main-light command, relights the whole fixture. Over Wi-Fi the ring and center can't show different colors, the ring can't be turned off on its own, and individual **Ring Segment** entities need Bluetooth. In RGB mode with the panel off, one ring section tied to the panel zone stays dark.
   - Built-in command pacing (`80ms` default) and gentle polling (`15s` default) to prevent firmware freezes on H60A6 hardware.
 - **Full Main Fixture Control (`light.<name>`)**
   - On / Off
@@ -49,6 +50,7 @@ No Govee Cloud account, API key, or internet access is required at runtime.
    - If the toggle doesn't appear immediately, power-cycle the ceiling light at the wall switch and wait 2–3 minutes.
 2. **Bluetooth LE (Recommended for Full Dual-Zone & Scene Support)**:
    - Make sure Home Assistant can reach your H60A6 over Bluetooth (local adapter or ESPHome Bluetooth Proxy) and enter the H60A6's Bluetooth MAC address during setup, because H60A6 ignores `ptReal` frames sent over Wi-Fi UDP `4003`.
+   - Without Bluetooth, Main Center off still works over Wi-Fi (see above); independent ring off, ring segments, native scenes, and music modes require Bluetooth.
 3. **Same Subnet / UDP Ports**:
    - Home Assistant and your H60A6 should be able to exchange UDP packets on ports **4001** (discovery), **4002** (status replies to HA), and **4003** (commands to the light).
    - If another integration already binds UDP port `4002`, this integration still sends all Wi-Fi commands in `wifi_send_only` mode; free UDP port `4002` if you also want live `devStatus` feedback.

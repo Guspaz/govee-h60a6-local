@@ -41,6 +41,7 @@ from .protocol import (
 )
 from .scenes import GoveeScene, load_h60a6_scenes
 from .transport import GoveeH60A6Client, GoveeTransportError
+from .zone_stream import GoveeZoneStreamer
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -115,6 +116,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self._effect_task: asyncio.Task[None] | None = None
         self._transition_task: asyncio.Task[None] | None = None
         self._segments_initialized: bool = False
+        self.zone_stream = GoveeZoneStreamer(hass, client, self.state)
         self.scenes: dict[str, GoveeScene] = (
             dict(scenes) if scenes is not None else load_h60a6_scenes()
         )
@@ -148,6 +150,12 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             self.state.last_error = str(err)
             self.state.available = False
             raise UpdateFailed(str(err)) from err
+
+        keep_panel_off = (
+            status is not None
+            and self._use_zone_stream
+            and await self._async_zone_stream_poll(status)
+        )
 
         if status is not None:
             prev_is_on = self.state.is_on
@@ -198,6 +206,9 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                 await self._cancel_effect_task()
                 self.state.effect = None
 
+        if keep_panel_off:
+            self.state.segments[MAIN_CENTER_SEGMENT - 1].is_on = False
+
         self.state.active_transport = self.client.active_transport
         self.state.available = self.client.active_transport != "offline"
         self.state.last_error = None
@@ -234,6 +245,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         """Cancel background tasks and close BLE connections on unload."""
         await self._cancel_transition_task()
         await self._cancel_effect_task()
+        await self.zone_stream.async_stop(send_disable=False)
         await self.client.async_close()
 
     def _sync_segments_color(
@@ -358,6 +370,12 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         """Turn on the H60A6 and apply any requested attributes."""
         await self._cancel_transition_task()
 
+        # Any main-light command lights the whole fixture again; ptReal scenes are
+        # ignored over Wi-Fi, so color is restored unless a new one is given.
+        await self._async_leave_zone_stream(
+            restore_color=rgb is None and color_temp_kelvin is None
+        )
+
         if effect is not None:
             if effect == EFFECT_SOLID:
                 await self._cancel_effect_task()
@@ -455,14 +473,20 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         await self._cancel_effect_task()
         self.state.effect = None
 
+        if self.zone_stream.active:
+            transition = None
+
         if transition is not None and transition > 0.25 and self.state.is_on:
             self._transition_task = self.hass.async_create_task(
                 self._run_fade_off(duration=transition)
             )
             return
 
-        await self.client.async_turn(False)
-        self.state.is_on = False
+        # Hold the lock so an in-progress panel-off stream start can't race the power-off.
+        async with self.zone_stream.lock:
+            await self.client.async_turn(False)
+            self.state.is_on = False
+            await self.zone_stream.async_stop()
         self._notify_state()
 
     async def _run_transition(
@@ -552,6 +576,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     async def async_start_effect(self, effect: str) -> None:
         """Start either a native ptReal scene/music mode or a local software effect."""
         await self._cancel_effect_task()
+        await self._async_leave_zone_stream(restore_color=True)
 
         if not self.state.is_on:
             await self.client.async_turn(True)
@@ -593,7 +618,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         """Stop any running dynamic effect and restore the last solid color/white."""
         await self._cancel_effect_task()
         self.state.effect = None
-        if self.state.is_on:
+        if self.state.is_on and not self.zone_stream.active:
             if self.state.color_temp_kelvin > 0:
                 await self.client.async_set_color_temp(self.state.color_temp_kelvin)
             else:
@@ -634,6 +659,14 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         """Control the H60A6 ambient halo ring (segments 1..12) via ptReal/BLE."""
         await self._cancel_effect_task()
         ring_segments = self.state.segments[:RING_SEGMENT_COUNT]
+        if self._use_zone_stream:
+            await self._async_set_ring_wifi(
+                is_on=is_on,
+                rgb=rgb,
+                color_temp_kelvin=color_temp_kelvin,
+                brightness_pct=brightness_pct,
+            )
+            return
         if not is_on or brightness_pct == 0:
             await self.client.async_set_segment_brightness(0, ALL_RING_SEGMENTS_MASK)
             self.state.ring.is_on = False
@@ -768,6 +801,24 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         if not valid:
             raise ValueError(f"Segments must be between 1 and {TOTAL_SEGMENT_COUNT}")
 
+        if self._use_zone_stream:
+            ring_indices = [idx for idx in valid if idx != MAIN_CENTER_SEGMENT]
+            if ring_indices:
+                _LOGGER.warning(
+                    "Individual ring segment control needs Bluetooth; ignoring segments %s over Wi-Fi",
+                    ring_indices,
+                )
+            if MAIN_CENTER_SEGMENT in valid:
+                await self._async_set_center_wifi(
+                    is_on=is_on,
+                    rgb=rgb,
+                    color_temp_kelvin=color_temp_kelvin,
+                    brightness_pct=brightness_pct,
+                )
+            else:
+                self._notify_state()
+            return
+
         mask = segments_to_bitmask(valid)
         if not is_on or brightness_pct == 0:
             await self.client.async_set_segment_brightness(0, mask)
@@ -877,6 +928,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     async def async_send_scene_id(self, scene_id: int) -> None:
         """Send an arbitrary numeric hardware scene ID via ptReal/BLE."""
         await self._cancel_effect_task()
+        await self._async_leave_zone_stream(restore_color=True)
         if not self.state.is_on:
             await self.client.async_turn(True)
             self.state.is_on = True
@@ -887,6 +939,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     async def async_send_music_mode(self, mode_id: int, sensitivity: int = 50) -> None:
         """Activate an onboard music mode via ptReal/BLE."""
         await self._cancel_effect_task()
+        await self._async_leave_zone_stream(restore_color=True)
         if not self.state.is_on:
             await self.client.async_turn(True)
             self.state.is_on = True
@@ -907,6 +960,8 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     ) -> None:
         """Stream an arbitrary RGB color array directly via Razer/DreamView UDP."""
         await self._cancel_effect_task()
+        async with self.zone_stream.lock:
+            await self.zone_stream.async_stop(send_disable=False)
         if not self.state.is_on:
             await self.client.async_turn(True)
             self.state.is_on = True
@@ -916,3 +971,152 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         await self.client.async_send_razer_colors(colors, gradient=gradient)
         self.state.effect = "Razer Stream"
         self._notify_state()
+
+    # -----------------------------------------------------------------------
+    # Wi-Fi Main Center off (panel-blackout stream, no BLE)
+    # -----------------------------------------------------------------------
+
+    @property
+    def _use_zone_stream(self) -> bool:
+        """Use the panel-off stream over Wi-Fi when BLE ptReal is unavailable."""
+        return self.client.wifi_enabled and not self.client.ble_enabled
+
+    async def _async_send_whole_light_color(self) -> None:
+        if self.state.color_temp_kelvin > 0:
+            await self.client.async_set_color_temp(self.state.color_temp_kelvin)
+        else:
+            await self.client.async_set_rgb(*self.state.rgb)
+
+    async def _async_set_center_wifi(
+        self,
+        *,
+        is_on: bool,
+        rgb: tuple[int, int, int] | None,
+        color_temp_kelvin: int | None,
+        brightness_pct: int | None,
+    ) -> None:
+        """Main Center over Wi-Fi: off blanks the panel, on relights the whole fixture."""
+        if is_on and brightness_pct != 0:
+            # The panel can only show the whole-light color, so this is a main-light command
+            await self.async_turn_on(
+                rgb=rgb, color_temp_kelvin=color_temp_kelvin, brightness_pct=brightness_pct
+            )
+            return
+
+        await self._cancel_transition_task()
+        await self._cancel_effect_task()
+        self.state.effect = None
+        async with self.zone_stream.lock:
+            self.state.segments[MAIN_CENTER_SEGMENT - 1].is_on = False
+            # While the fixture is off, only remember it so a later ring turn-on is ring-only
+            if self.state.is_on:
+                await self.zone_stream.async_push()
+        self._notify_state()
+
+    async def _async_set_ring_wifi(
+        self,
+        *,
+        is_on: bool,
+        rgb: tuple[int, int, int] | None,
+        color_temp_kelvin: int | None,
+        brightness_pct: int | None,
+    ) -> None:
+        """Ambient Ring over Wi-Fi: drives the whole-light color, keeping the panel dark if off."""
+        if not is_on or brightness_pct == 0:
+            _LOGGER.warning(
+                "Turning off only the Ambient Ring needs Bluetooth; over Wi-Fi turn off "
+                "Main Center or the whole light instead"
+            )
+            self._notify_state()
+            return
+
+        await self._cancel_transition_task()
+        await self._cancel_effect_task()
+        self.state.effect = None
+        center = self.state.segments[MAIN_CENTER_SEGMENT - 1]
+        async with self.zone_stream.lock:
+            panel_off = not center.is_on
+            if not self.state.is_on:
+                if panel_off:
+                    await self.zone_stream.async_push()
+                await self.client.async_turn(True)
+                self.state.is_on = True
+            if color_temp_kelvin is not None:
+                kelvin = clamp(color_temp_kelvin, MIN_KELVIN, MAX_KELVIN)
+                await self.client.async_set_color_temp(kelvin)
+                self.state.color_temp_kelvin = kelvin
+                self._sync_segments_color(kelvin_to_rgb(kelvin), color_temp_kelvin=kelvin)
+            elif rgb is not None:
+                r, g, b = clamp(rgb[0], 0, 255), clamp(rgb[1], 0, 255), clamp(rgb[2], 0, 255)
+                await self.client.async_set_rgb(r, g, b)
+                self.state.rgb = (r, g, b)
+                self.state.color_temp_kelvin = 0
+                self._sync_segments_color((r, g, b))
+            if brightness_pct is not None:
+                pct = clamp(brightness_pct, 1, 100)
+                await self.client.async_set_brightness(pct)
+                self.state.brightness = pct
+                self._sync_segments_brightness(pct)
+            self.state.ring.is_on = True
+            for seg in self.state.segments[:RING_SEGMENT_COUNT]:
+                seg.is_on = True
+            if panel_off:
+                # A colorwc repaints the panel until the next frame
+                await self.zone_stream.async_push()
+        self._segments_initialized = True
+        self._notify_state()
+
+    async def _async_leave_zone_stream(self, *, restore_color: bool) -> None:
+        """Relight the main panel before a whole-light command takes over."""
+        if not self._use_zone_stream:
+            return
+        center = self.state.segments[MAIN_CENTER_SEGMENT - 1]
+        async with self.zone_stream.lock:
+            if not (self.zone_stream.active or not center.is_on):
+                return
+            await self.zone_stream.async_stop()
+            center.is_on = True
+            self.state.ring.is_on = True
+            for seg in self.state.segments:
+                seg.is_on = True
+            # Ending the stream doesn't repaint the panel; a native colorwc does
+            if restore_color:
+                if not self.state.is_on:
+                    await self.client.async_turn(True)
+                    self.state.is_on = True
+                await self._async_send_whole_light_color()
+
+    async def _async_zone_stream_poll(self, status: Any) -> bool:
+        """Reconcile devStatus with the panel-off stream; True keeps Main Center tracked off.
+
+        devStatus reports the whole-light color even while the panel is blanked.
+        """
+        center = self.state.segments[MAIN_CENTER_SEGMENT - 1]
+        first_poll = not self.zone_stream.polled
+        self.zone_stream.polled = True
+        if center.is_on:
+            return False
+        if not status.is_on:
+            if self.zone_stream.active:
+                async with self.zone_stream.lock:
+                    await self.zone_stream.async_stop(send_disable=False)
+            return False
+        # A wall-switch power cut shows up as failed polls (unavailable), not as off
+        if (not self.state.is_on or not self.state.available) and not first_poll:
+            # Turned on elsewhere (Govee app / wall switch): the panel is lit again
+            async with self.zone_stream.lock:
+                await self.zone_stream.async_stop(send_disable=False)
+            center.is_on = True
+            return False
+        if (
+            not self.zone_stream.active
+            and not self.zone_stream.lock.locked()
+            and not self.state.razer_active
+        ):
+            # e.g. after an HA restart with Main Center restored as off
+            try:
+                async with self.zone_stream.lock:
+                    await self.zone_stream.async_push()
+            except GoveeTransportError as err:
+                _LOGGER.debug("Failed to resume H60A6 panel-off stream: %s", err)
+        return True

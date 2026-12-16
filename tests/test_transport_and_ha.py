@@ -89,6 +89,21 @@ class MockGoveeDeviceProtocol(asyncio.DatagramProtocol):
             self.transport.sendto(reply, (addr[0], self.reply_port))
 
 
+def _last_razer_zones(device: MockGoveeDeviceProtocol) -> list[tuple[int, int, int]]:
+    """Decode the zone colors of the most recent DreamView `0xB0` frame sent to the mock."""
+    import base64
+
+    for msg in reversed(device.received_commands):
+        if msg["cmd"] != "razer":
+            continue
+        frame = base64.b64decode(msg["data"]["pt"])
+        if frame[3] != 0xB0:
+            continue
+        count = frame[5]
+        return [tuple(frame[6 + 3 * i : 9 + 3 * i]) for i in range(count)]  # type: ignore[misc]
+    raise AssertionError("no DreamView color frame was sent")
+
+
 class FakeBleClient:
     """In-memory fake BleakClient recording 20-byte writes."""
 
@@ -460,38 +475,26 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main_light.color_temp_kelvin, 3200)
         self.assertIsNone(main_light.rgb_color)
 
-        # Control ambient ring & individual segment 3 via ptReal
+        # Over Wi-Fi only, the ring follows the whole-light color (native colorwc)
         await ring_light.async_turn_on(**{ATTR_RGB_COLOR: (0, 255, 200), ATTR_BRIGHTNESS: 255})
         self.assertTrue(ring_light.is_on)
         self.assertEqual(ring_light.rgb_color, (0, 255, 200))
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.mock_device.color, {"r": 0, "g": 255, "b": 200})
 
-        await seg3_light.async_turn_on(**{ATTR_RGB_COLOR: (255, 180, 0), ATTR_BRIGHTNESS: 128})
-        self.assertEqual(seg3_light.rgb_color, (255, 180, 0))
-
-        # Control main center panel (segment 13, mask 0x1000 -> LE 00 10; 191/255 = 75% scales RGB)
-        import base64
-
+        # Main center on with a color is a whole-light command; off blanks only the panel
         await center_light.async_turn_on(**{ATTR_RGB_COLOR: (64, 128, 255), ATTR_BRIGHTNESS: 191})
         self.assertTrue(center_light.is_on)
         self.assertEqual(center_light.rgb_color, (64, 128, 255))
-        self.assertEqual(coord.state.segments[12].rgb, (64, 128, 255))
         self.assertEqual(coord.state.segments[12].brightness, 75)
-        await asyncio.sleep(0.05)
-        ptreal_cmds = [m for m in self.mock_device.received_commands if m["cmd"] == "ptReal"]
-        self.assertGreaterEqual(len(ptreal_cmds), 3)
-        decoded_ptreal = [
-            base64.b64decode(m["data"]["command"][0]) for m in ptreal_cmds
-        ]
-        self.assertTrue(
-            any(
-                pkt[0:7] == bytes([0x33, 0x05, 0x15, 0x01, 48, 96, 191])
-                and pkt[12:14] == bytes([0x00, 0x10])
-                for pkt in decoded_ptreal
-            )
-        )
         await center_light.async_turn_off()
         self.assertFalse(center_light.is_on)
-        self.assertFalse(coord.state.segments[12].is_on)
+        self.assertTrue(ring_light.is_on)
+        await asyncio.sleep(0.05)
+        self.assertFalse(any(m["cmd"] == "ptReal" for m in self.mock_device.received_commands))
+        self.assertEqual(
+            _last_razer_zones(self.mock_device), [(64, 128, 255)] * 11 + [(0, 0, 0)]
+        )
 
         # Verify all 75 scene_param-backed scenes (0xA3 + single/multi-chunk 0xA4) are exposed while no-param scenes remain omitted
         self.assertIn("Scene: Sunrise", main_light.effect_list)
@@ -518,15 +521,15 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
 
     async def test_segment_and_ring_remember_color_across_off_on(self) -> None:
         """Turning a segment or ambient ring off and on remembers its previous color & brightness."""
-        import base64
         from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_RGB_COLOR
         from homeassistant.config_entries import ConfigEntry
         from homeassistant.core import HomeAssistant
 
         from custom_components.govee_h60a6_local.const import (
+            CONF_BLE_ADDRESS,
             CONF_HOST,
             CONF_TRANSPORT_MODE,
-            TRANSPORT_WIFI_ONLY,
+            TRANSPORT_WIFI_PREFERRED,
         )
         from custom_components.govee_h60a6_local.coordinator import GoveeH60A6Coordinator
         from custom_components.govee_h60a6_local.light import (
@@ -535,21 +538,37 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             GoveeH60A6RingLight,
             GoveeH60A6SegmentLight,
         )
-        from custom_components.govee_h60a6_local.transport import GoveeH60A6Client
+        from custom_components.govee_h60a6_local.transport import (
+            GoveeBleTransport,
+            GoveeH60A6Client,
+        )
 
+        # ptReal segment frames only reach the H60A6 over BLE (Wi-Fi-only uses zone streaming)
+        fake_ble = FakeBleClient()
         hass = HomeAssistant()
         entry = ConfigEntry(
             entry_id="test_memory",
-            data={CONF_HOST: "127.0.0.1", CONF_TRANSPORT_MODE: TRANSPORT_WIFI_ONLY},
+            data={
+                CONF_HOST: "127.0.0.1",
+                CONF_BLE_ADDRESS: "AA:BB:CC:DD:EE:FF",
+                CONF_TRANSPORT_MODE: TRANSPORT_WIFI_PREFERRED,
+            },
             unique_id="h60a6_memory",
         )
         client = GoveeH60A6Client(
             host="127.0.0.1",
             hub=self.hub,
-            transport_mode=TRANSPORT_WIFI_ONLY,
+            ble_transport=GoveeBleTransport(
+                "AA:BB:CC:DD:EE:FF", idle_timeout=0, client_factory=lambda: fake_ble
+            ),
+            transport_mode=TRANSPORT_WIFI_PREFERRED,
             command_delay_ms=0,
             lan_timeout=0.5,
         )
+
+        def ptreal_sent() -> list[bytes]:
+            return [data for _uuid, data in fake_ble.written if data[0] == 0x33]
+
         coord = GoveeH60A6Coordinator(hass, entry, client, poll_interval=60)
         await coord.async_request_refresh()
 
@@ -563,14 +582,10 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         # 1. Setting whole-light RGB syncs segments so turning seg 3 off/on keeps RED, not white
         await main_light.async_turn_on(**{ATTR_RGB_COLOR: (255, 0, 0)})
         await seg3_light.async_turn_off()
-        self.mock_device.received_commands.clear()
+        fake_ble.written.clear()
         await seg3_light.async_turn_on()
         await asyncio.sleep(0.05)
-        ptreal_pkts = [
-            base64.b64decode(m["data"]["command"][0])
-            for m in self.mock_device.received_commands
-            if m["cmd"] == "ptReal"
-        ]
+        ptreal_pkts = ptreal_sent()
         self.assertTrue(
             any(
                 pkt[0:7] == bytes([0x33, 0x05, 0x15, 0x01, 255, 0, 0])
@@ -582,16 +597,12 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         # 2. Setting seg 3 to custom RGB + 50% brightness, turning OFF, then ON restores it
         await seg3_light.async_turn_on(**{ATTR_RGB_COLOR: (0, 255, 128), ATTR_BRIGHTNESS: 128})
         await seg3_light.async_turn_off()
-        self.mock_device.received_commands.clear()
+        fake_ble.written.clear()
         await seg3_light.async_turn_on()
         await asyncio.sleep(0.05)
         self.assertEqual(seg3_light.rgb_color, (0, 255, 128))
         self.assertEqual(coord.state.segments[2].brightness, 50)
-        ptreal_pkts = [
-            base64.b64decode(m["data"]["command"][0])
-            for m in self.mock_device.received_commands
-            if m["cmd"] == "ptReal"
-        ]
+        ptreal_pkts = ptreal_sent()
         # 50% of (0, 255, 128) = (0, 128, 64) on segment 3 (bitmask 0x0004 -> 04 00)
         self.assertTrue(
             any(
@@ -609,17 +620,13 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(center_light.is_on)
         self.assertEqual(center_light.rgb_color, (10, 20, 30))
 
-        self.mock_device.received_commands.clear()
+        fake_ble.written.clear()
         await ring_light.async_turn_on()
         await asyncio.sleep(0.05)
         self.assertEqual(seg1_light.rgb_color, (255, 0, 0))
         self.assertEqual(seg2_light.rgb_color, (0, 0, 255))
         self.assertEqual(center_light.rgb_color, (10, 20, 30))
-        ptreal_pkts = [
-            base64.b64decode(m["data"]["command"][0])
-            for m in self.mock_device.received_commands
-            if m["cmd"] == "ptReal"
-        ]
+        ptreal_pkts = ptreal_sent()
         self.assertTrue(
             any(
                 pkt[0:7] == bytes([0x33, 0x05, 0x15, 0x01, 0, 0, 255])
@@ -631,22 +638,18 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         # 4. Center & Ring Kelvin white-channel control & off/on memory
         from homeassistant.components.light import ATTR_COLOR_TEMP_KELVIN, ColorMode
 
-        self.mock_device.received_commands.clear()
+        fake_ble.written.clear()
         await center_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 4000, ATTR_BRIGHTNESS: 255})
         self.assertEqual(center_light.color_mode, ColorMode.COLOR_TEMP)
         self.assertEqual(center_light.color_temp_kelvin, 4000)
         self.assertIsNone(center_light.rgb_color)
         await center_light.async_turn_off()
-        self.mock_device.received_commands.clear()
+        fake_ble.written.clear()
         await center_light.async_turn_on()
         await asyncio.sleep(0.05)
         self.assertEqual(center_light.color_mode, ColorMode.COLOR_TEMP)
         self.assertEqual(center_light.color_temp_kelvin, 4000)
-        ptreal_pkts = [
-            base64.b64decode(m["data"]["command"][0])
-            for m in self.mock_device.received_commands
-            if m["cmd"] == "ptReal"
-        ]
+        ptreal_pkts = ptreal_sent()
         # 4000 == 0x0FA0 on segment 13 (0x1000 -> LE 00 10)
         self.assertTrue(
             any(
@@ -666,19 +669,194 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         await ring_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 2700})
         await seg3_light.async_turn_off()
         await asyncio.sleep(0.05)
-        self.mock_device.received_commands.clear()
+        fake_ble.written.clear()
         await seg3_light.async_turn_on()
         await asyncio.sleep(0.05)
-        ptreal_pkts = [
-            base64.b64decode(m["data"]["command"][0])
-            for m in self.mock_device.received_commands
-            if m["cmd"] == "ptReal"
-        ]
+        ptreal_pkts = ptreal_sent()
         self.assertEqual(len(ptreal_pkts), 1)
         self.assertEqual(ptreal_pkts[0][0:4], bytes([0x33, 0x05, 0x15, 0x01]))
         self.assertEqual(ptreal_pkts[0][7:9], bytes([0x00, 0x00]))
         self.assertEqual(ptreal_pkts[0][12:14], bytes([0x04, 0x00]))
         self.assertFalse(any(pkt[0:4] == bytes([0x33, 0x05, 0x15, 0x02]) for pkt in ptreal_pkts))
+        await coord.async_shutdown_tasks()
+
+    async def test_wifi_only_main_center_off_keeps_ring_white(self) -> None:
+        """Without BLE, Main Center off blanks only the panel over Wi-Fi, keeping the ring's white LEDs."""
+        import base64
+
+        from homeassistant.components.light import (
+            ATTR_BRIGHTNESS,
+            ATTR_COLOR_TEMP_KELVIN,
+            ATTR_RGB_COLOR,
+        )
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        from custom_components.govee_h60a6_local.const import (
+            CONF_HOST,
+            CONF_TRANSPORT_MODE,
+            TRANSPORT_WIFI_ONLY,
+        )
+        from custom_components.govee_h60a6_local.coordinator import GoveeH60A6Coordinator
+        from custom_components.govee_h60a6_local.light import (
+            GoveeH60A6CenterLight,
+            GoveeH60A6MainLight,
+            GoveeH60A6RingLight,
+        )
+        from custom_components.govee_h60a6_local.transport import GoveeH60A6Client
+
+        def make_coord() -> GoveeH60A6Coordinator:
+            entry = ConfigEntry(
+                entry_id="test_stream",
+                data={CONF_HOST: "127.0.0.1", CONF_TRANSPORT_MODE: TRANSPORT_WIFI_ONLY},
+                unique_id="h60a6_stream",
+            )
+            client = GoveeH60A6Client(
+                host="127.0.0.1",
+                hub=self.hub,
+                transport_mode=TRANSPORT_WIFI_ONLY,
+                command_delay_ms=0,
+                lan_timeout=0.5,
+            )
+            return GoveeH60A6Coordinator(HomeAssistant(), entry, client, poll_interval=60)
+
+        def sent() -> list[tuple[str, Any]]:
+            out: list[tuple[str, Any]] = []
+            for m in self.mock_device.received_commands:
+                if m["cmd"] == "razer":
+                    frame = base64.b64decode(m["data"]["pt"])
+                    out.append(("razer_on" if frame[4] else "razer_off", None) if frame[3] == 0xB1 else ("frame", None))
+                elif m["cmd"] in ("turn", "brightness"):
+                    out.append((m["cmd"], m["data"]["value"]))
+                elif m["cmd"] == "colorwc":
+                    c = m["data"]["color"]
+                    out.append(("colorwc", ((c["r"], c["g"], c["b"]), m["data"]["colorTemInKelvin"])))
+            return out
+
+        coord = make_coord()
+        await coord.async_request_refresh()
+        main_light = GoveeH60A6MainLight(coord)
+        center_light = GoveeH60A6CenterLight(coord)
+        ring_light = GoveeH60A6RingLight(coord)
+
+        await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 4000, ATTR_BRIGHTNESS: 255})
+        await asyncio.sleep(0.05)
+        self.assertFalse(coord.zone_stream.active)
+
+        # 1. Main Center off streams an all-black frame on top of the native Kelvin white
+        self.mock_device.received_commands.clear()
+        await center_light.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.assertTrue(coord.zone_stream.active)
+        self.assertEqual(sent(), [("razer_on", None), ("frame", None)])
+        self.assertEqual(_last_razer_zones(self.mock_device), [(0, 0, 0)] * 12)
+        self.assertFalse(center_light.is_on)
+        self.assertTrue(ring_light.is_on)
+        self.assertTrue(main_light.is_on)
+
+        # 2. devStatus still reports the native white; Main Center stays tracked off
+        await coord.async_request_refresh()
+        self.assertFalse(center_light.is_on)
+        self.assertEqual(ring_light.color_temp_kelvin, 4000)
+
+        # 3. Ring brightness / Kelvin use native commands, then re-blank the panel
+        self.mock_device.received_commands.clear()
+        await ring_light.async_turn_on(**{ATTR_BRIGHTNESS: 128})
+        await ring_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 2700})
+        await asyncio.sleep(0.05)
+        self.assertEqual(
+            sent(),
+            [
+                ("brightness", 50),
+                ("frame", None),
+                ("colorwc", ((0, 0, 0), 2700)),
+                ("frame", None),
+            ],
+        )
+        self.assertEqual(ring_light.color_temp_kelvin, 2700)
+        self.assertEqual(coord.state.ring.brightness, 50)
+        self.assertFalse(center_light.is_on)
+
+        # 4. Ring-only off isn't possible over Wi-Fi and is ignored
+        self.mock_device.received_commands.clear()
+        await ring_light.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.assertEqual(sent(), [])
+        self.assertTrue(ring_light.is_on)
+
+        # 5. Main off keeps Main Center off, so a later ring turn-on is ring-only
+        await main_light.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.assertFalse(coord.zone_stream.active)
+        self.mock_device.received_commands.clear()
+        await ring_light.async_turn_on()
+        await asyncio.sleep(0.05)
+        self.assertEqual(
+            sent(),
+            [("razer_on", None), ("frame", None), ("turn", 1), ("turn", 1), ("frame", None)],
+        )
+        self.assertTrue(ring_light.is_on)
+        self.assertFalse(center_light.is_on)
+
+        # 6. After an HA restart with Main Center restored off, the first poll re-blanks
+        await coord.async_shutdown_tasks()
+        coord = make_coord()
+        coord.state.segments[12].is_on = False
+        self.mock_device.received_commands.clear()
+        await coord.async_request_refresh()
+        await asyncio.sleep(0.05)
+        self.assertTrue(coord.zone_stream.active)
+        self.assertEqual(sent(), [("razer_on", None), ("frame", None)])
+        main_light = GoveeH60A6MainLight(coord)
+        center_light = GoveeH60A6CenterLight(coord)
+        ring_light = GoveeH60A6RingLight(coord)
+        self.assertFalse(center_light.is_on)
+
+        # 7. Any main-light command relights the whole fixture (colorwc repaints the panel)
+        self.mock_device.received_commands.clear()
+        await main_light.async_turn_on(**{ATTR_BRIGHTNESS: 255})
+        await asyncio.sleep(0.05)
+        self.assertFalse(coord.zone_stream.active)
+        self.assertEqual(
+            sent(),
+            [("razer_off", None), ("colorwc", ((0, 0, 0), 2700)), ("brightness", 100)],
+        )
+        self.assertTrue(center_light.is_on)
+
+        # 8. Concurrent commands enter streaming only once
+        self.mock_device.received_commands.clear()
+        await asyncio.gather(
+            center_light.async_turn_off(),
+            ring_light.async_turn_on(**{ATTR_RGB_COLOR: (255, 0, 0)}),
+        )
+        await asyncio.sleep(0.05)
+        self.assertEqual(sum(1 for kind, _ in sent() if kind == "razer_on"), 1)
+        # RGB is blanked by the frame too, so the ring color is streamed in the ring zones
+        self.assertEqual(
+            _last_razer_zones(self.mock_device), [(255, 0, 0)] * 11 + [(0, 0, 0)]
+        )
+
+        # 9. Turned on elsewhere (wall switch / Govee app) -> the panel is lit again
+        await main_light.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.mock_device.on_off = 1
+        await coord.async_request_refresh()
+        self.assertTrue(main_light.is_on)
+        self.assertTrue(center_light.is_on)
+        self.assertFalse(coord.zone_stream.active)
+
+        # 10. Wall-switch power cycle (polls fail, then succeed) also relights the panel
+        from homeassistant.helpers.update_coordinator import UpdateFailed
+
+        await center_light.async_turn_off()
+        self.assertTrue(coord.zone_stream.active)
+        self.mock_device.drop_packets = True
+        with self.assertRaises(UpdateFailed):
+            await coord.async_request_refresh()
+        self.mock_device.drop_packets = False
+        await coord.async_request_refresh()
+        self.assertTrue(center_light.is_on)
+        self.assertFalse(coord.zone_stream.active)
         await coord.async_shutdown_tasks()
 
     async def test_port_in_use_falls_back_to_wifi_send_only(self) -> None:
