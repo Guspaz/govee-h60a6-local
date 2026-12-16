@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import colorsys
+import dataclasses
 from datetime import timedelta
 import logging
 import math
@@ -156,6 +157,16 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             and self._use_zone_stream
             and await self._async_zone_stream_poll(status)
         )
+        if (
+            status is not None
+            and self.zone_stream.active
+            and status.color_temp_kelvin == 0
+            and status.rgb == (0, 0, 0)
+        ):
+            # While streaming, devStatus reports black instead of the whole-light color
+            status = dataclasses.replace(
+                status, rgb=self.state.rgb, color_temp_kelvin=self.state.color_temp_kelvin
+            )
 
         if status is not None:
             prev_is_on = self.state.is_on
@@ -1036,27 +1047,31 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         center = self.state.segments[MAIN_CENTER_SEGMENT - 1]
         async with self.zone_stream.lock:
             panel_off = not center.is_on
+            # Measured on H60A6: right after power-on in stream mode the light ignores the
+            # next color/brightness about 1 time in 12; sending them twice fixed it (0/72).
+            repeat = panel_off and not self.state.is_on
             if not self.state.is_on:
                 if panel_off:
                     await self.zone_stream.async_push()
                 await self.client.async_turn(True)
                 self.state.is_on = True
-            if color_temp_kelvin is not None:
-                kelvin = clamp(color_temp_kelvin, MIN_KELVIN, MAX_KELVIN)
-                await self.client.async_set_color_temp(kelvin)
-                self.state.color_temp_kelvin = kelvin
-                self._sync_segments_color(kelvin_to_rgb(kelvin), color_temp_kelvin=kelvin)
-            elif rgb is not None:
-                r, g, b = clamp(rgb[0], 0, 255), clamp(rgb[1], 0, 255), clamp(rgb[2], 0, 255)
-                await self.client.async_set_rgb(r, g, b)
-                self.state.rgb = (r, g, b)
-                self.state.color_temp_kelvin = 0
-                self._sync_segments_color((r, g, b))
-            if brightness_pct is not None:
-                pct = clamp(brightness_pct, 1, 100)
-                await self.client.async_set_brightness(pct)
-                self.state.brightness = pct
-                self._sync_segments_brightness(pct)
+            for _ in range(2 if repeat else 1):
+                if color_temp_kelvin is not None:
+                    kelvin = clamp(color_temp_kelvin, MIN_KELVIN, MAX_KELVIN)
+                    await self.client.async_set_color_temp(kelvin)
+                    self.state.color_temp_kelvin = kelvin
+                    self._sync_segments_color(kelvin_to_rgb(kelvin), color_temp_kelvin=kelvin)
+                elif rgb is not None:
+                    r, g, b = clamp(rgb[0], 0, 255), clamp(rgb[1], 0, 255), clamp(rgb[2], 0, 255)
+                    await self.client.async_set_rgb(r, g, b)
+                    self.state.rgb = (r, g, b)
+                    self.state.color_temp_kelvin = 0
+                    self._sync_segments_color((r, g, b))
+                if brightness_pct is not None:
+                    pct = clamp(brightness_pct, 1, 100)
+                    await self.client.async_set_brightness(pct)
+                    self.state.brightness = pct
+                    self._sync_segments_brightness(pct)
             self.state.ring.is_on = True
             for seg in self.state.segments[:RING_SEGMENT_COUNT]:
                 seg.is_on = True

@@ -403,6 +403,35 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
 
         await client.async_close()
 
+    async def test_status_poll_is_paced_with_commands(self) -> None:
+        """devStatus polls wait out the command gap instead of landing right after a command."""
+        import time
+
+        from custom_components.govee_h60a6_local.const import TRANSPORT_WIFI_ONLY
+        from custom_components.govee_h60a6_local.transport import GoveeH60A6Client
+
+        client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            transport_mode=TRANSPORT_WIFI_ONLY,
+            command_delay_ms=150,
+            lan_timeout=0.5,
+        )
+        sent_at: list[float] = []
+        original = self.hub.send_command
+
+        def record(host: str, payload: bytes) -> None:
+            sent_at.append(time.monotonic())
+            original(host, payload)
+
+        self.hub.send_command = record  # type: ignore[method-assign]
+        try:
+            await asyncio.gather(client.async_set_brightness(50), client.async_get_status())
+        finally:
+            self.hub.send_command = original  # type: ignore[method-assign]
+        self.assertEqual(len(sent_at), 2)
+        self.assertGreaterEqual(sent_at[1] - sent_at[0], 0.14)
+
     async def test_coordinator_and_entities_end_to_end(self) -> None:
         from homeassistant.components.light import (
             ATTR_BRIGHTNESS,
@@ -754,7 +783,9 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ring_light.is_on)
         self.assertTrue(main_light.is_on)
 
-        # 2. devStatus still reports the native white; Main Center stays tracked off
+        # 2. While streaming, devStatus reports black; the tracked white and Main Center off are kept
+        self.mock_device.color = {"r": 0, "g": 0, "b": 0}
+        self.mock_device.kelvin = 0
         await coord.async_request_refresh()
         self.assertFalse(center_light.is_on)
         self.assertEqual(ring_light.color_temp_kelvin, 4000)
@@ -857,6 +888,28 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         await coord.async_request_refresh()
         self.assertTrue(center_light.is_on)
         self.assertFalse(coord.zone_stream.active)
+
+        # 11. Ring-only from off sends color/brightness twice (the light sometimes ignores the first)
+        await main_light.async_turn_off()
+        await center_light.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.mock_device.received_commands.clear()
+        await ring_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 3000, ATTR_BRIGHTNESS: 51})
+        await asyncio.sleep(0.05)
+        self.assertEqual(
+            sent(),
+            [
+                ("razer_on", None),
+                ("frame", None),
+                ("turn", 1),
+                ("turn", 1),
+                ("colorwc", ((0, 0, 0), 3000)),
+                ("brightness", 20),
+                ("colorwc", ((0, 0, 0), 3000)),
+                ("brightness", 20),
+                ("frame", None),
+            ],
+        )
         await coord.async_shutdown_tasks()
 
     async def test_port_in_use_falls_back_to_wifi_send_only(self) -> None:

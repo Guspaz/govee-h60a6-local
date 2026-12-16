@@ -13,7 +13,7 @@ Design principles:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import errno
 import logging
 import socket
@@ -221,9 +221,15 @@ class GoveeLanHub:
         self._transport.sendto(build_scan_payload(), (target_host, self.discovery_port))
 
     async def async_query_status(
-        self, host: str, timeout: float = DEFAULT_LAN_TIMEOUT
+        self,
+        host: str,
+        timeout: float = DEFAULT_LAN_TIMEOUT,
+        send: Callable[[bytes], Awaitable[None]] | None = None,
     ) -> GoveeDeviceStatus:
-        """Send `devStatus` to `host` and await its UDP reply on port 4002."""
+        """Send `devStatus` to `host` and await its UDP reply on port 4002.
+
+        `send` lets the caller pace/serialize the request with its other commands.
+        """
         if not self.is_running:
             await self.async_start()
 
@@ -231,7 +237,11 @@ class GoveeLanHub:
         fut: asyncio.Future[GoveeDeviceStatus] = loop.create_future()
         self._status_waiters.setdefault(host, []).append(fut)
         try:
-            self.send_command(host, build_status_payload())
+            payload = build_status_payload()
+            if send is not None:
+                await send(payload)
+            else:
+                self.send_command(host, payload)
             return await asyncio.wait_for(fut, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError) as err:
             raise TimeoutError(
@@ -655,6 +665,7 @@ class GoveeH60A6Client:
         if not self.hub.is_running:
             await self.hub.async_start()
         await self._pace_wifi()
+        _LOGGER.debug("Wi-Fi -> %s: %s", self.host, payload.decode("utf-8", "replace"))
         self.hub.send_command(self.host, payload)
         self.active_transport = "wifi" if self.hub.receive_enabled else "wifi_send_only"
 
@@ -731,13 +742,24 @@ class GoveeH60A6Client:
             self.active_transport = "wifi_send_only"
             return None
 
+        host = self.host
+        hub = self.hub
+
+        async def _paced_send(payload: bytes) -> None:
+            # Queue/pace the poll with commands; the reply wait happens outside the lock
+            async with self._cmd_lock:
+                await self._pace_wifi()
+                _LOGGER.debug("Wi-Fi -> %s: devStatus", host)
+                hub.send_command(host, payload)
+
         try:
-            status = await self.hub.async_query_status(
-                self.host, timeout=self.lan_timeout
+            status = await hub.async_query_status(
+                host, timeout=self.lan_timeout, send=_paced_send
             )
             self._wifi_healthy = True
             self._consecutive_wifi_failures = 0
             self.active_transport = "wifi"
+            _LOGGER.debug("Wi-Fi <- %s: %s", host, status)
             return status
         except Exception as err:
             self._consecutive_wifi_failures += 1
