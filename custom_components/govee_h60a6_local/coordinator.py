@@ -48,6 +48,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Consecutive failed devStatus polls before entities go unavailable
 POLL_MISSES_BEFORE_UNAVAILABLE = 3
+# H60A6 occasionally ignores a Wi-Fi command (e.g. 6/72 right after a stream-mode
+# power-on), so turn-on color/brightness commands and panel-off frames are sent twice.
+WIFI_COMMAND_REPEATS = 2
 
 
 def _compute_local_effect_rgb(effect: str, phase: float) -> tuple[int, int, int]:
@@ -453,21 +456,31 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                     seg.is_on = True
 
         if all_segments_off and rgb is None and color_temp_kelvin is None:
+            for _ in range(self._command_repeats):
+                await self._async_send_whole_light_color()
             if self.state.color_temp_kelvin > 0:
-                await self.client.async_set_color_temp(self.state.color_temp_kelvin)
                 self._sync_segments_color(
                     kelvin_to_rgb(self.state.color_temp_kelvin),
                     color_temp_kelvin=self.state.color_temp_kelvin,
                     mark_on=True,
                 )
             else:
-                await self.client.async_set_rgb(*self.state.rgb)
                 self._sync_segments_color(self.state.rgb, mark_on=True)
             self._segments_initialized = True
 
+        for _ in range(self._command_repeats):
+            if rgb is not None:
+                r, g, b = clamp(rgb[0], 0, 255), clamp(rgb[1], 0, 255), clamp(rgb[2], 0, 255)
+                await self.client.async_set_rgb(r, g, b)
+            if color_temp_kelvin is not None:
+                await self.client.async_set_color_temp(
+                    clamp(color_temp_kelvin, MIN_KELVIN, MAX_KELVIN)
+                )
+            if brightness_pct is not None:
+                await self.client.async_set_brightness(clamp(brightness_pct, 1, 100))
+
         if rgb is not None:
             r, g, b = clamp(rgb[0], 0, 255), clamp(rgb[1], 0, 255), clamp(rgb[2], 0, 255)
-            await self.client.async_set_rgb(r, g, b)
             self.state.rgb = (r, g, b)
             self.state.color_temp_kelvin = 0
             self._sync_segments_color((r, g, b), mark_on=True, reset_brightness=True)
@@ -475,7 +488,6 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
         if color_temp_kelvin is not None:
             kelvin = clamp(color_temp_kelvin, MIN_KELVIN, MAX_KELVIN)
-            await self.client.async_set_color_temp(kelvin)
             self.state.color_temp_kelvin = kelvin
             self._sync_segments_color(
                 kelvin_to_rgb(kelvin),
@@ -487,7 +499,6 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
         if brightness_pct is not None:
             pct = clamp(brightness_pct, 1, 100)
-            await self.client.async_set_brightness(pct)
             self.state.brightness = pct
             self._sync_segments_brightness(pct)
 
@@ -1011,6 +1022,11 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         """Use the panel-off stream over Wi-Fi when BLE ptReal is unavailable."""
         return self.client.wifi_enabled and not self.client.ble_enabled
 
+    @property
+    def _command_repeats(self) -> int:
+        """How many times to send each Wi-Fi color/brightness command from a light turn-on."""
+        return WIFI_COMMAND_REPEATS if self.client.wifi_enabled else 1
+
     async def _async_send_whole_light_color(self) -> None:
         if self.state.color_temp_kelvin > 0:
             await self.client.async_set_color_temp(self.state.color_temp_kelvin)
@@ -1066,15 +1082,20 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         center = self.state.segments[MAIN_CENTER_SEGMENT - 1]
         async with self.zone_stream.lock:
             panel_off = not center.is_on
-            # Measured on H60A6: right after power-on in stream mode the light ignores the
-            # next color/brightness about 1 time in 12; sending them twice fixed it (0/72).
-            repeat = panel_off and not self.state.is_on
             if not self.state.is_on:
                 if panel_off:
                     await self.zone_stream.async_push()
                 await self.client.async_turn(True)
                 self.state.is_on = True
-            for _ in range(2 if repeat else 1):
+            # Brightness first: it doesn't relight a blanked panel, while a colorwc does
+            # until the next frame, so the colors go last to keep that flash short.
+            if brightness_pct is not None:
+                pct = clamp(brightness_pct, 1, 100)
+                for _ in range(self._command_repeats):
+                    await self.client.async_set_brightness(pct)
+                self.state.brightness = pct
+                self._sync_segments_brightness(pct)
+            for _ in range(self._command_repeats):
                 if color_temp_kelvin is not None:
                     kelvin = clamp(color_temp_kelvin, MIN_KELVIN, MAX_KELVIN)
                     await self.client.async_set_color_temp(kelvin)
@@ -1086,11 +1107,6 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                     self.state.rgb = (r, g, b)
                     self.state.color_temp_kelvin = 0
                     self._sync_segments_color((r, g, b))
-                if brightness_pct is not None:
-                    pct = clamp(brightness_pct, 1, 100)
-                    await self.client.async_set_brightness(pct)
-                    self.state.brightness = pct
-                    self._sync_segments_brightness(pct)
             self.state.ring.is_on = True
             for seg in self.state.segments[:RING_SEGMENT_COUNT]:
                 seg.is_on = True
@@ -1122,7 +1138,8 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                 if not self.state.is_on:
                     await self.client.async_turn(True)
                     self.state.is_on = True
-                await self._async_send_whole_light_color()
+                for _ in range(self._command_repeats):
+                    await self._async_send_whole_light_color()
 
     async def _async_zone_stream_poll(self, status: Any) -> bool:
         """Reconcile devStatus with the panel-off stream; True keeps Main Center tracked off.

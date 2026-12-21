@@ -71,6 +71,8 @@ class GoveeZoneStreamer:
             self.active = True
             self.device_streaming = True
             self._start_keepalive()
+        # Sent twice: a lost frame would leave the panel lit until the next keepalive
+        await self._async_send_frame()
         await self._async_send_frame()
 
     async def async_stop(self, *, send_disable: bool = True) -> None:

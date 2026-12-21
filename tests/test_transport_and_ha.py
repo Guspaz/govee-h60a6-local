@@ -777,7 +777,7 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         await center_light.async_turn_off()
         await asyncio.sleep(0.05)
         self.assertTrue(coord.zone_stream.active)
-        self.assertEqual(sent(), [("razer_on", None), ("frame", None)])
+        self.assertEqual(sent(), [("razer_on", None), ("frame", None), ("frame", None)])
         self.assertEqual(_last_razer_zones(self.mock_device), [(0, 0, 0)] * 12)
         self.assertFalse(center_light.is_on)
         self.assertTrue(ring_light.is_on)
@@ -799,8 +799,12 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             sent(),
             [
                 ("brightness", 50),
+                ("brightness", 50),
+                ("frame", None),
                 ("frame", None),
                 ("colorwc", ((0, 0, 0), 2700)),
+                ("colorwc", ((0, 0, 0), 2700)),
+                ("frame", None),
                 ("frame", None),
             ],
         )
@@ -824,7 +828,15 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(
             sent(),
-            [("razer_on", None), ("frame", None), ("turn", 1), ("turn", 1), ("frame", None)],
+            [
+                ("razer_on", None),
+                ("frame", None),
+                ("frame", None),
+                ("turn", 1),
+                ("turn", 1),
+                ("frame", None),
+                ("frame", None),
+            ],
         )
         self.assertTrue(ring_light.is_on)
         self.assertFalse(center_light.is_on)
@@ -837,7 +849,7 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         await coord.async_request_refresh()
         await asyncio.sleep(0.05)
         self.assertTrue(coord.zone_stream.active)
-        self.assertEqual(sent(), [("razer_on", None), ("frame", None)])
+        self.assertEqual(sent(), [("razer_on", None), ("frame", None), ("frame", None)])
         main_light = GoveeH60A6MainLight(coord)
         center_light = GoveeH60A6CenterLight(coord)
         ring_light = GoveeH60A6RingLight(coord)
@@ -850,7 +862,13 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(coord.zone_stream.active)
         self.assertEqual(
             sent(),
-            [("razer_off", None), ("colorwc", ((0, 0, 0), 2700)), ("brightness", 100)],
+            [
+                ("razer_off", None),
+                ("colorwc", ((0, 0, 0), 2700)),
+                ("colorwc", ((0, 0, 0), 2700)),
+                ("brightness", 100),
+                ("brightness", 100),
+            ],
         )
         self.assertTrue(center_light.is_on)
 
@@ -916,7 +934,7 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent(), [("turn", 0), ("turn", 0), ("razer_off", None)])
         self.assertFalse(coord.zone_stream.device_streaming)
 
-        # 11. Ring-only from off sends color/brightness twice (the light sometimes ignores the first)
+        # 11. Ring-only from off sends every color/brightness command and frame twice
         await main_light.async_turn_off()
         await center_light.async_turn_off()
         await asyncio.sleep(0.05)
@@ -928,12 +946,14 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             [
                 ("razer_on", None),
                 ("frame", None),
+                ("frame", None),
                 ("turn", 1),
                 ("turn", 1),
-                ("colorwc", ((0, 0, 0), 3000)),
+                ("brightness", 20),
                 ("brightness", 20),
                 ("colorwc", ((0, 0, 0), 3000)),
-                ("brightness", 20),
+                ("colorwc", ((0, 0, 0), 3000)),
+                ("frame", None),
                 ("frame", None),
             ],
         )
