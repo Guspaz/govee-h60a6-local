@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable, Iterator
 import colorsys
+import contextlib
 import dataclasses
 from datetime import timedelta
+import functools
 import logging
 import math
 import random
@@ -34,6 +37,7 @@ from .const import (
     TOTAL_SEGMENT_COUNT,
 )
 from .protocol import (
+    GoveeDeviceStatus,
     GoveeState,
     clamp,
     kelvin_to_rgb,
@@ -51,6 +55,40 @@ POLL_MISSES_BEFORE_UNAVAILABLE = 3
 # H60A6 occasionally ignores a Wi-Fi command (e.g. 6/72 right after a stream-mode
 # power-on), so turn-on color/brightness commands and panel-off frames are sent twice.
 WIFI_COMMAND_REPEATS = 2
+# Wi-Fi commands are never acknowledged, so the light's status is checked this long
+# after a command (it reflects changes within 0.2 s) and whatever it missed is re-sent.
+CHECK_DELAY_S = 0.7
+CHECK_TIMEOUT_S = 1.0
+# Status checks per command, so at most one fewer re-sends
+CHECK_ATTEMPTS = 3
+
+# (Kelvin, None) in white mode or (0, RGB), and (is_on, brightness, color)
+_ReportedColor = tuple[int, tuple[int, int, int] | None]
+_Report = tuple[bool, int, _ReportedColor]
+_BLACK: _ReportedColor = (0, (0, 0, 0))
+
+
+def _reported_color(kelvin: int, rgb: tuple[int, int, int]) -> _ReportedColor:
+    return (kelvin, None) if kelvin > 0 else (0, tuple(rgb))
+
+
+def _report_of(status: GoveeDeviceStatus) -> _Report:
+    return (
+        status.is_on,
+        status.brightness,
+        _reported_color(status.color_temp_kelvin, status.rgb),
+    )
+
+
+def _light_command(func: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+    """Mark a coordinator method as a command that changes the light."""
+
+    @functools.wraps(func)
+    async def wrapper(self: GoveeH60A6Coordinator, *args: Any, **kwargs: Any) -> None:
+        with self._command():
+            await func(self, *args, **kwargs)
+
+    return wrapper
 
 
 def _compute_local_effect_rgb(effect: str, phase: float) -> tuple[int, int, int]:
@@ -124,6 +162,14 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self._transition_task: asyncio.Task[None] | None = None
         self._segments_initialized: bool = False
         self._missed_polls = 0
+        self._command_seq = 0
+        self._commands_active = 0
+        self._check_wanted = False
+        self._check_task: asyncio.Task[None] | None = None
+        self._last_report: _Report | None = None
+        # Reports the light would still give if it missed the unchecked commands
+        self._unconfirmed: set[_Report] = set()
+        self._color_unconfirmed = False
         self.zone_stream = GoveeZoneStreamer(hass, client, self.state)
         self.scenes: dict[str, GoveeScene] = (
             dict(scenes) if scenes is not None else load_h60a6_scenes()
@@ -151,11 +197,11 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
     async def _async_update_data(self) -> GoveeState:
         """Poll `devStatus` over Wi-Fi LAN (or maintain optimistic BLE state)."""
+        seq = self._command_seq
         try:
             status = await self.client.async_get_status()
         except GoveeTransportError as err:
             self._missed_polls += 1
-            self.state.active_transport = self.client.active_transport
             self.state.last_error = str(err)
             if self._missed_polls < POLL_MISSES_BEFORE_UNAVAILABLE:
                 # H60A6 occasionally ignores a single devStatus; don't flap unavailable
@@ -166,22 +212,37 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                     err,
                 )
                 return self.state
+            self.state.active_transport = self.client.active_transport
             self.state.available = False
             raise UpdateFailed(str(err)) from err
         self._missed_polls = 0
 
+        if self._superseded(seq) or (
+            self._check_task is not None and not self._check_task.done()
+        ):
+            # The reply may predate a command; it only proves the light is reachable
+            status = None
+        return await self._async_apply_status(status, seq)
+
+    async def _async_apply_status(
+        self, status: GoveeDeviceStatus | None, seq: int
+    ) -> GoveeState:
+        """Update tracked state from a devStatus reply (None = nothing new to apply)."""
+        if status is not None:
+            self._last_report = _report_of(status)
         keep_panel_off = (
             status is not None
             and self._use_zone_stream
             and await self._async_zone_stream_poll(status)
         )
+        if self._superseded(seq):
+            return self.state  # a command started while the stream was being updated
         if (
             status is not None
-            and self.zone_stream.active
-            and status.color_temp_kelvin == 0
-            and status.rgb == (0, 0, 0)
+            and self._panel_off()
+            and _report_of(status)[2] == _BLACK
         ):
-            # While streaming, devStatus reports black instead of the whole-light color
+            # With the panel blanked, devStatus reports black instead of the ring's white
             status = dataclasses.replace(
                 status, rgb=self.state.rgb, color_temp_kelvin=self.state.color_temp_kelvin
             )
@@ -274,6 +335,9 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         """Cancel background tasks and close BLE connections on unload."""
         await self._cancel_transition_task()
         await self._cancel_effect_task()
+        self._command_seq += 1  # any superseded check still sleeping stops by itself
+        if self._check_task is not None and not self._check_task.done():
+            self._check_task.cancel()
         await self.zone_stream.async_stop(send_disable=False)
         await self.client.async_close()
 
@@ -317,8 +381,13 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             seg.brightness = pct
 
     def _notify_state(self) -> None:
-        self.state.active_transport = self.client.active_transport
-        self.state.available = self.client.active_transport != "offline"
+        # The client says "offline" after a single missed poll, which is tolerated here
+        if (
+            self.client.active_transport != "offline"
+            or self._missed_polls >= POLL_MISSES_BEFORE_UNAVAILABLE
+        ):
+            self.state.active_transport = self.client.active_transport
+            self.state.available = self.client.active_transport != "offline"
         self.state.last_error = None
         self.async_set_updated_data(self.state)
 
@@ -387,6 +456,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     # Primary Light Controls
     # -----------------------------------------------------------------------
 
+    @_light_command
     async def async_turn_on(
         self,
         *,
@@ -503,7 +573,9 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             self._sync_segments_brightness(pct)
 
         self._notify_state()
+        self._check_wanted = True
 
+    @_light_command
     async def async_turn_off(self, *, transition: float | None = None) -> None:
         """Turn off the H60A6 (with optional smooth fade-out)."""
         await self._cancel_transition_task()
@@ -526,9 +598,12 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             if self._use_zone_stream:
                 # The light may still be in stream mode unknown to us (e.g. after an HA
                 # restart), which makes it ignore color/brightness after the next power-on.
-                self.zone_stream.device_streaming = True
-            await self.zone_stream.async_stop()
+                # Nothing reports whether it left, so it's told twice.
+                for _ in range(self._command_repeats):
+                    self.zone_stream.device_streaming = True
+                    await self.zone_stream.async_stop()
         self._notify_state()
+        self._check_wanted = True
 
     async def _run_transition(
         self,
@@ -602,9 +677,10 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                 self.state.brightness = pct
                 self._notify_state()
                 await asyncio.sleep(step_sleep)
-            await self.client.async_turn(False)
-            self.state.is_on = False
-            self._notify_state()
+            with self._command():
+                await self.client.async_turn(False)
+                self.state.is_on = False
+                self._notify_state()
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -614,6 +690,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     # Effects, Native Scenes & Music Modes
     # -----------------------------------------------------------------------
 
+    @_light_command
     async def async_start_effect(self, effect: str) -> None:
         """Start either a native ptReal scene/music mode or a local software effect."""
         await self._cancel_effect_task()
@@ -655,6 +732,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
 
         raise ValueError(f"Unknown effect: {effect}")
 
+    @_light_command
     async def async_stop_effect(self) -> None:
         """Stop any running dynamic effect and restore the last solid color/white."""
         await self._cancel_effect_task()
@@ -689,6 +767,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     # Ambient Backlight Ring & Individual Segment Controls (ptReal / BLE)
     # -----------------------------------------------------------------------
 
+    @_light_command
     async def async_set_ring(
         self,
         *,
@@ -810,6 +889,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self._segments_initialized = True
         self._notify_state()
 
+    @_light_command
     async def async_set_center(
         self,
         *,
@@ -828,6 +908,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             brightness_pct=brightness_pct,
         )
 
+    @_light_command
     async def async_set_segments(
         self,
         segment_indices: list[int],
@@ -966,6 +1047,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     # Advanced Service Helpers
     # -----------------------------------------------------------------------
 
+    @_light_command
     async def async_send_scene_id(self, scene_id: int) -> None:
         """Send an arbitrary numeric hardware scene ID via ptReal/BLE."""
         await self._cancel_effect_task()
@@ -977,6 +1059,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self.state.effect = f"Scene #{scene_id}"
         self._notify_state()
 
+    @_light_command
     async def async_send_music_mode(self, mode_id: int, sensitivity: int = 50) -> None:
         """Activate an onboard music mode via ptReal/BLE."""
         await self._cancel_effect_task()
@@ -988,12 +1071,14 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
         self.state.effect = f"Music #{mode_id}"
         self._notify_state()
 
+    @_light_command
     async def async_send_raw_ptreal(self, hex_commands: list[str]) -> None:
         """Parse hex frames (auto-padding & XOR checksumming) and transmit."""
         packets = [parse_hex_to_ble_packet(cmd) for cmd in hex_commands]
         await self.client.async_send_raw_packets(packets)
         self._notify_state()
 
+    @_light_command
     async def async_set_razer_segments(
         self,
         colors: list[tuple[int, int, int]],
@@ -1058,6 +1143,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             if self.state.is_on:
                 await self.zone_stream.async_push()
         self._notify_state()
+        self._check_wanted = True
 
     async def _async_set_ring_wifi(
         self,
@@ -1076,6 +1162,8 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             self._notify_state()
             return
 
+        if rgb is not None or color_temp_kelvin is not None:
+            self._color_unconfirmed = True
         await self._cancel_transition_task()
         await self._cancel_effect_task()
         self.state.effect = None
@@ -1115,6 +1203,7 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                 await self.zone_stream.async_push()
         self._segments_initialized = True
         self._notify_state()
+        self._check_wanted = True
 
     async def _async_leave_zone_stream(self, *, restore_color: bool) -> None:
         """Relight the main panel before a whole-light command takes over."""
@@ -1144,11 +1233,17 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
     async def _async_zone_stream_poll(self, status: Any) -> bool:
         """Reconcile devStatus with the panel-off stream; True keeps Main Center tracked off.
 
-        devStatus reports the whole-light color even while the panel is blanked.
+        Verified on hardware: while a panel-off frame is in effect, devStatus reports the
+        frame's ring color (black for white light, even across off/on). Any other color
+        means a `colorwc` from elsewhere or a power cut has lit the panel again.
         """
         center = self.state.segments[MAIN_CENTER_SEGMENT - 1]
         first_poll = not self.zone_stream.polled
         self.zone_stream.polled = True
+        if first_poll and self._segments_initialized and not center.is_on:
+            # After an HA restart only the ring entity remembers the whole-light color
+            self.state.color_temp_kelvin = self.state.ring.color_temp_kelvin
+            self.state.rgb = self.state.ring.rgb
         if center.is_on:
             return False
         if not status.is_on:
@@ -1156,19 +1251,14 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
                 async with self.zone_stream.lock:
                     await self.zone_stream.async_stop(send_disable=False)
             return False
-        # Only a real outage (unavailable) counts as a wall-switch power cycle, not a missed poll
-        if (not self.state.is_on or not self.state.available) and not first_poll:
-            # Turned on elsewhere (Govee app / wall switch): the panel is lit again.
-            # Leave stream mode too, in case the light wasn't actually power-cycled.
+        if self.state.razer_active:
+            return True
+        if _report_of(status)[2] not in (_BLACK, self._expected_report()[2]):
             async with self.zone_stream.lock:
                 await self.zone_stream.async_stop()
             center.is_on = True
             return False
-        if (
-            not self.zone_stream.active
-            and not self.zone_stream.lock.locked()
-            and not self.state.razer_active
-        ):
+        if not self.zone_stream.active and not self.zone_stream.lock.locked():
             # e.g. after an HA restart with Main Center restored as off
             try:
                 async with self.zone_stream.lock:
@@ -1176,3 +1266,155 @@ class GoveeH60A6Coordinator(DataUpdateCoordinator[GoveeState]):
             except GoveeTransportError as err:
                 _LOGGER.debug("Failed to resume H60A6 panel-off stream: %s", err)
         return True
+
+    # -----------------------------------------------------------------------
+    # Wi-Fi command check-and-correct
+    # -----------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _command(self) -> Iterator[None]:
+        """Track a command in progress, so status replies that overlap it are ignored.
+
+        Also remembers what the light may still be showing if it misses the command.
+        Those values accumulate across quick successive commands until a check runs.
+        """
+        self._command_seq += 1
+        self._commands_active += 1
+        self._unconfirmed.add(self._expected_report())
+        if self._last_report is not None:
+            self._unconfirmed.add(self._last_report)
+        try:
+            yield
+        finally:
+            self._commands_active -= 1
+            self._command_seq += 1
+            if not self._commands_active:
+                if self._check_wanted and self.client.can_query_status:
+                    self._start_check()
+                else:
+                    self._clear_unconfirmed()
+                self._check_wanted = False
+
+    def _start_check(self) -> None:
+        coro = self._async_check_commands(self._command_seq)
+        create = getattr(self.hass, "async_create_background_task", None)
+        if create is not None:
+            self._check_task = create(coro, f"{DOMAIN}_command_check")
+        else:
+            self._check_task = self.hass.async_create_task(coro)
+
+    def _clear_unconfirmed(self) -> None:
+        self._unconfirmed.clear()
+        self._color_unconfirmed = False
+
+    def _superseded(self, seq: int) -> bool:
+        """True once any command has started since `seq` was read."""
+        return self._commands_active > 0 or self._command_seq != seq
+
+    def _panel_off(self) -> bool:
+        return (
+            self._use_zone_stream
+            and not self.state.segments[MAIN_CENTER_SEGMENT - 1].is_on
+        )
+
+    def _expected_report(self) -> _Report:
+        """What devStatus should say if the light is showing the tracked state."""
+        color = _reported_color(self.state.color_temp_kelvin, self.state.rgb)
+        if self._panel_off() and self.state.color_temp_kelvin > 0:
+            color = _BLACK
+        return (self.state.is_on, self.state.brightness, color)
+
+    def _missed_parts(self, status: GoveeDeviceStatus) -> set[str]:
+        """Return the parts of the tracked state the light is still showing old values for.
+
+        Values that are neither wanted nor old were set elsewhere (e.g. the Govee app)
+        and are not counted, so they are accepted rather than overridden.
+        """
+        if self.state.effect is not None or (
+            self._transition_task is not None and not self._transition_task.done()
+        ):
+            return set()  # no fixed target
+        is_on, brightness, color = _report_of(status)
+        if is_on != self.state.is_on:
+            return {"power"} if is_on in {old[0] for old in self._unconfirmed} else set()
+        if not is_on:
+            return set()
+        missed: set[str] = set()
+        if brightness != self.state.brightness and brightness in {
+            old[1] for old in self._unconfirmed
+        }:
+            missed.add("brightness")
+        if color != self._expected_report()[2]:
+            lit = _reported_color(self.state.color_temp_kelvin, self.state.rgb)
+            if self._panel_off() and color == lit:
+                missed.add("panel off")
+            elif color in {old[2] for old in self._unconfirmed}:
+                missed.add("color")
+        return missed
+
+    async def _async_check_commands(self, seq: int) -> None:
+        """Compare the light's status with the last command and re-send what it missed."""
+        status: GoveeDeviceStatus | None = None
+        try:
+            for attempt in range(1, CHECK_ATTEMPTS + 1):
+                await asyncio.sleep(CHECK_DELAY_S)
+                if self._superseded(seq):
+                    return
+                status = await self.client.async_probe_status(CHECK_TIMEOUT_S)
+                if self._superseded(seq):
+                    return
+                if status is None:
+                    continue
+                missed = self._missed_parts(status)
+                if not missed:
+                    break
+                if attempt == CHECK_ATTEMPTS:
+                    _LOGGER.warning(
+                        "H60A6 %s still ignoring a command (%s) after re-sending it",
+                        self.client.host,
+                        ", ".join(sorted(missed)),
+                    )
+                    break
+                _LOGGER.info(
+                    "H60A6 %s ignored a command (%s); re-sending",
+                    self.client.host,
+                    ", ".join(sorted(missed)),
+                )
+                await self._async_resend(missed, seq)
+        except GoveeTransportError as err:
+            _LOGGER.debug("H60A6 command check failed: %s", err)
+            status = None
+        finally:
+            if not self._superseded(seq):
+                self._clear_unconfirmed()
+        if status is not None and not self._superseded(seq):
+            self._missed_polls = 0
+            await self._async_apply_status(status, seq)
+            self.async_set_updated_data(self.state)
+
+    async def _async_resend(self, missed: set[str], seq: int) -> None:
+        """Re-send the missed parts, giving way as soon as a newer command starts."""
+        color_missed = "color" in missed or (
+            # A ring-only light reports black whatever its color, so assume a new color
+            # was lost along with the brightness
+            self._color_unconfirmed and "brightness" in missed
+        )
+        steps: list[Callable[[], Awaitable[Any]]] = []
+        if "power" in missed:
+            if self.state.is_on and self._panel_off():
+                steps.append(self.zone_stream.async_push)
+            steps.append(lambda: self.client.async_turn(self.state.is_on))
+        if self.state.is_on:
+            if missed & {"power", "brightness"}:
+                steps += [
+                    lambda: self.client.async_set_brightness(self.state.brightness)
+                ] * self._command_repeats
+            if color_missed or "power" in missed:
+                steps += [self._async_send_whole_light_color] * self._command_repeats
+            if self._panel_off():
+                steps.append(self.zone_stream.async_push)
+        async with self.zone_stream.lock:
+            for step in steps:
+                if self._superseded(seq):
+                    return
+                await step()

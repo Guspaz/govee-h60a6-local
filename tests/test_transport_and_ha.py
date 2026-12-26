@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass, field
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import sys
 import types
 from typing import Any
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parent.parent
 COMP_DIR = ROOT / "custom_components" / "govee_h60a6_local"
@@ -35,6 +37,31 @@ class MockGoveeDeviceProtocol(asyncio.DatagramProtocol):
         self.kelvin = 4000
         self.received_commands: list[dict[str, Any]] = []
         self.drop_packets = False
+        # Commands named here are received but ignored once each, like a flaky light
+        self.ignore_cmds: list[str] = []
+        # While a stream frame is in effect, devStatus reports its first zone, not colorwc
+        self.frame_color: dict[str, int] | None = None
+        self.reply_delay = 0.0
+
+    @property
+    def panel_lit(self) -> bool:
+        return bool(self.on_off) and self.frame_color is None
+
+    def _status_reply(self) -> bytes:
+        streamed = self.frame_color is not None
+        return json.dumps(
+            {
+                "msg": {
+                    "cmd": "devStatus",
+                    "data": {
+                        "onOff": self.on_off,
+                        "brightness": self.brightness,
+                        "color": self.frame_color if streamed else self.color,
+                        "colorTemInKelvin": 0 if streamed else self.kelvin,
+                    },
+                }
+            }
+        ).encode("utf-8")
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -46,6 +73,9 @@ class MockGoveeDeviceProtocol(asyncio.DatagramProtocol):
         self.received_commands.append(msg)
         cmd = msg["cmd"]
         payload = msg.get("data", {})
+        if cmd in self.ignore_cmds:
+            self.ignore_cmds.remove(cmd)
+            return
 
         if cmd == "turn":
             self.on_off = int(payload["value"])
@@ -54,21 +84,18 @@ class MockGoveeDeviceProtocol(asyncio.DatagramProtocol):
         elif cmd == "colorwc":
             self.color = dict(payload["color"])
             self.kelvin = int(payload.get("colorTemInKelvin", 0))
+            self.frame_color = None
+        elif cmd == "razer":
+            frame = base64.b64decode(payload["pt"])
+            if frame[3] == 0xB0:
+                self.frame_color = {"r": frame[6], "g": frame[7], "b": frame[8]}
         elif cmd == "devStatus":
-            reply = json.dumps(
-                {
-                    "msg": {
-                        "cmd": "devStatus",
-                        "data": {
-                            "onOff": self.on_off,
-                            "brightness": self.brightness,
-                            "color": self.color,
-                            "colorTemInKelvin": self.kelvin,
-                        },
-                    }
-                }
-            ).encode("utf-8")
-            self.transport.sendto(reply, (addr[0], self.reply_port))
+            asyncio.get_running_loop().call_later(
+                self.reply_delay,
+                self.transport.sendto,
+                self._status_reply(),
+                (addr[0], self.reply_port),
+            )
         elif cmd == "scan":
             reply = json.dumps(
                 {
@@ -239,6 +266,12 @@ def _install_ha_stubs() -> None:
         async def async_request_refresh(self) -> None:
             self.data = await self._async_update_data()
 
+        async def async_refresh(self) -> None:
+            try:
+                self.data = await self._async_update_data()
+            except uc_mod.UpdateFailed:
+                pass
+
         def async_set_updated_data(self, data: Any) -> None:
             self.data = data
 
@@ -319,6 +352,13 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             bind_host="127.0.0.1",
         )
         await self.hub.async_start()
+
+        from custom_components.govee_h60a6_local import coordinator as coordinator_mod
+
+        # Check commands almost immediately, so the checks also run in every other test
+        delay_patch = unittest.mock.patch.object(coordinator_mod, "CHECK_DELAY_S", 0.01)
+        delay_patch.start()
+        self.addCleanup(delay_patch.stop)
 
     async def asyncTearDown(self) -> None:
         await self.hub.async_stop(force=True)
@@ -784,8 +824,6 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(main_light.is_on)
 
         # 2. While streaming, devStatus reports black; the tracked white and Main Center off are kept
-        self.mock_device.color = {"r": 0, "g": 0, "b": 0}
-        self.mock_device.kelvin = 0
         await coord.async_request_refresh()
         self.assertFalse(center_light.is_on)
         self.assertEqual(ring_light.color_temp_kelvin, 4000)
@@ -841,19 +879,38 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ring_light.is_on)
         self.assertFalse(center_light.is_on)
 
-        # 6. After an HA restart with Main Center restored off, the first poll re-blanks
+        # 6. After an HA restart, the first poll re-blanks and recovers the ring's color
         await coord.async_shutdown_tasks()
         coord = make_coord()
-        coord.state.segments[12].is_on = False
+        main_light = GoveeH60A6MainLight(coord)
+        center_light = GoveeH60A6CenterLight(coord)
+        ring_light = GoveeH60A6RingLight(coord)
+
+        async def last_ring_state() -> Any:
+            return types.SimpleNamespace(
+                state="on",
+                attributes={
+                    "rgb_color": (255, 174, 84),
+                    "color_temp_kelvin": 2700,
+                    "brightness": 128,
+                    "ring_enabled": True,
+                },
+            )
+
+        async def last_center_state() -> Any:
+            return types.SimpleNamespace(state="off", attributes={"segment_enabled": False})
+
+        ring_light.async_get_last_state = last_ring_state  # type: ignore[method-assign]
+        center_light.async_get_last_state = last_center_state  # type: ignore[method-assign]
+        await ring_light.async_added_to_hass()
+        await center_light.async_added_to_hass()
         self.mock_device.received_commands.clear()
         await coord.async_request_refresh()
         await asyncio.sleep(0.05)
         self.assertTrue(coord.zone_stream.active)
         self.assertEqual(sent(), [("razer_on", None), ("frame", None), ("frame", None)])
-        main_light = GoveeH60A6MainLight(coord)
-        center_light = GoveeH60A6CenterLight(coord)
-        ring_light = GoveeH60A6RingLight(coord)
         self.assertFalse(center_light.is_on)
+        self.assertEqual(main_light.color_temp_kelvin, 2700)
 
         # 7. Any main-light command relights the whole fixture (colorwc repaints the panel)
         self.mock_device.received_commands.clear()
@@ -885,19 +942,27 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
             _last_razer_zones(self.mock_device), [(255, 0, 0)] * 11 + [(0, 0, 0)]
         )
 
-        # 9. Turned on elsewhere (wall switch / Govee app) -> the panel is lit again
+        # 9. Turned on elsewhere: the panel stays dark until something sends a new color
         await main_light.async_turn_off()
         await asyncio.sleep(0.05)
         self.mock_device.on_off = 1
         await coord.async_request_refresh()
         self.assertTrue(main_light.is_on)
+        self.assertFalse(center_light.is_on)
+        self.assertTrue(coord.zone_stream.active)
+        await asyncio.sleep(0.05)
+        self.mock_device.frame_color = None
+        self.mock_device.kelvin = 5000
+        await coord.async_request_refresh()
         self.assertTrue(center_light.is_on)
+        self.assertEqual(main_light.color_temp_kelvin, 5000)
         self.assertFalse(coord.zone_stream.active)
 
         # 10. A single missed poll keeps the light available and Main Center off
         from homeassistant.helpers.update_coordinator import UpdateFailed
 
         await center_light.async_turn_off()
+        await asyncio.sleep(0.05)
         self.assertTrue(coord.zone_stream.active)
         self.mock_device.drop_packets = True
         await coord.async_request_refresh()
@@ -907,20 +972,30 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(center_light.is_on)
         self.assertTrue(coord.zone_stream.active)
 
-        # Wall-switch power cycle (an outage long enough to go unavailable) relights the panel
-        self.mock_device.drop_packets = True
-        await coord.async_request_refresh()
-        await coord.async_request_refresh()
-        with self.assertRaises(UpdateFailed):
+        async def outage() -> None:
+            self.mock_device.drop_packets = True
             await coord.async_request_refresh()
-        self.assertFalse(main_light.available)
-        self.mock_device.drop_packets = False
+            await coord.async_request_refresh()
+            with self.assertRaises(UpdateFailed):
+                await coord.async_request_refresh()
+            self.assertFalse(main_light.available)
+            self.mock_device.drop_packets = False
+
+        # An outage without a power cut leaves the light ring-only, and HA agrees
+        await outage()
+        await coord.async_request_refresh()
+        self.assertTrue(main_light.available)
+        self.assertFalse(center_light.is_on)
+        self.assertEqual(main_light.color_temp_kelvin, 5000)
+
+        # A wall-switch power cycle relights the panel
+        await outage()
+        self.mock_device.frame_color = None
         self.mock_device.received_commands.clear()
         await coord.async_request_refresh()
         await asyncio.sleep(0.05)
         self.assertTrue(center_light.is_on)
         self.assertFalse(coord.zone_stream.active)
-        # ...and tells the light to leave stream mode, in case it wasn't really power-cycled
         self.assertIn(("razer_off", None), sent())
 
         # 10b. If streaming ended without the light being told, turning off still ends it
@@ -931,7 +1006,9 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
         self.mock_device.received_commands.clear()
         await main_light.async_turn_off()
         await asyncio.sleep(0.05)
-        self.assertEqual(sent(), [("turn", 0), ("turn", 0), ("razer_off", None)])
+        self.assertEqual(
+            sent(), [("turn", 0), ("turn", 0), ("razer_off", None), ("razer_off", None)]
+        )
         self.assertFalse(coord.zone_stream.device_streaming)
 
         # 11. Ring-only from off sends every color/brightness command and frame twice
@@ -957,6 +1034,194 @@ class TestTransportAndEntities(unittest.IsolatedAsyncioTestCase):
                 ("frame", None),
             ],
         )
+        await coord.async_shutdown_tasks()
+
+    async def test_wifi_missed_commands_are_corrected(self) -> None:
+        """A command the light ignored is re-sent; a change made elsewhere is accepted."""
+        from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_COLOR_TEMP_KELVIN
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        from custom_components.govee_h60a6_local import coordinator as coordinator_mod
+        from custom_components.govee_h60a6_local.const import (
+            CONF_HOST,
+            CONF_TRANSPORT_MODE,
+            TRANSPORT_WIFI_ONLY,
+        )
+        from custom_components.govee_h60a6_local.light import (
+            GoveeH60A6CenterLight,
+            GoveeH60A6MainLight,
+            GoveeH60A6RingLight,
+        )
+        from custom_components.govee_h60a6_local.transport import GoveeH60A6Client
+
+        delay = 0.15
+        with unittest.mock.patch.multiple(
+            coordinator_mod, CHECK_DELAY_S=delay, CHECK_TIMEOUT_S=0.1
+        ):
+            client = GoveeH60A6Client(
+                host="127.0.0.1",
+                hub=self.hub,
+                transport_mode=TRANSPORT_WIFI_ONLY,
+                command_delay_ms=0,
+                lan_timeout=0.5,
+            )
+            coord = coordinator_mod.GoveeH60A6Coordinator(
+                HomeAssistant(),
+                ConfigEntry(
+                    entry_id="test_verify",
+                    data={CONF_HOST: "127.0.0.1", CONF_TRANSPORT_MODE: TRANSPORT_WIFI_ONLY},
+                ),
+                client,
+                poll_interval=60,
+            )
+            await coord.async_request_refresh()
+            main_light = GoveeH60A6MainLight(coord)
+            ring_light = GoveeH60A6RingLight(coord)
+            center_light = GoveeH60A6CenterLight(coord)
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 4000, ATTR_BRIGHTNESS: 255})
+            await asyncio.sleep(delay + 0.2)
+
+            # 1. Both copies of the color command ignored -> re-sent after the check
+            self.mock_device.ignore_cmds = ["colorwc", "colorwc"]
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 2700})
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.mock_device.kelvin, 4000)
+            await asyncio.sleep(delay + 0.2)
+            self.assertEqual(self.mock_device.kelvin, 2700)
+            self.assertEqual(main_light.color_temp_kelvin, 2700)
+
+            # 2. Changed elsewhere (e.g. Govee app) before the check -> accepted, not overridden
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 3000})
+            await asyncio.sleep(0.05)
+            self.mock_device.kelvin = 5000
+            await asyncio.sleep(delay + 0.2)
+            self.assertEqual(self.mock_device.kelvin, 5000)
+            self.assertEqual(main_light.color_temp_kelvin, 5000)
+
+            # 3. Ring-only: a missed brightness is re-sent and the panel re-blanked
+            await center_light.async_turn_off()
+            await asyncio.sleep(delay + 0.2)
+            self.mock_device.ignore_cmds = ["brightness", "brightness"]
+            await ring_light.async_turn_on(**{ATTR_BRIGHTNESS: 128})
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.mock_device.brightness, 100)
+            self.mock_device.received_commands.clear()
+            await asyncio.sleep(delay + 0.2)
+            self.assertEqual(self.mock_device.brightness, 50)
+            self.assertTrue(
+                any(m["cmd"] == "razer" for m in self.mock_device.received_commands)
+            )
+            self.assertFalse(center_light.is_on)
+
+            # 4. A missed power-off is re-sent
+            self.mock_device.ignore_cmds = ["turn", "turn"]
+            await main_light.async_turn_off()
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.mock_device.on_off, 1)
+            await asyncio.sleep(delay + 0.2)
+            self.assertEqual(self.mock_device.on_off, 0)
+            self.assertFalse(main_light.is_on)
+
+            # 5. A newer command without its own check (fade-off) cancels the older check
+            await main_light.async_turn_on(**{ATTR_BRIGHTNESS: 255})
+            await coord.async_turn_off(transition=0.5)
+            await asyncio.sleep(delay + 0.6)
+            self.assertEqual(self.mock_device.on_off, 0)
+
+            # 6. If every check goes unanswered, a later poll doesn't re-send the command
+            await main_light.async_turn_on(**{ATTR_BRIGHTNESS: 255})
+            self.mock_device.drop_packets = True
+            await asyncio.sleep(1.0)
+            self.mock_device.drop_packets = False
+            self.mock_device.on_off = 0  # then turned off in the Govee app
+            await coord.async_request_refresh()
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.mock_device.on_off, 0)
+            self.assertFalse(main_light.is_on)
+
+            # 7. A lost status reply doesn't stop the check
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 6500})
+            await asyncio.sleep(delay + 0.1)
+            self.mock_device.ignore_cmds = ["colorwc", "colorwc", "devStatus"]
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 2700})
+            await asyncio.sleep(delay * 2 + 0.3)
+            self.assertEqual(self.mock_device.kelvin, 2700)
+
+            # 8. A miss is still caught when another command follows before the check
+            self.mock_device.ignore_cmds = ["colorwc", "colorwc"]
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 4000})
+            await asyncio.sleep(0.02)
+            await main_light.async_turn_on(**{ATTR_BRIGHTNESS: 77})
+            await asyncio.sleep(delay + 0.1)
+            self.assertEqual(self.mock_device.kelvin, 4000)
+            self.assertEqual(main_light.color_temp_kelvin, 4000)
+
+            # 9. A missed Main Center off is re-sent
+            self.mock_device.ignore_cmds = ["razer"] * 3
+            await center_light.async_turn_off()
+            await asyncio.sleep(0.02)
+            self.assertTrue(self.mock_device.panel_lit)
+            await asyncio.sleep(delay + 0.1)
+            self.assertFalse(self.mock_device.panel_lit)
+            self.assertFalse(center_light.is_on)
+
+            # 10. A light that keeps ignoring a command is shown as it really is
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 4000})
+            await asyncio.sleep(delay + 0.1)
+            self.mock_device.ignore_cmds = ["colorwc"] * 6
+            await main_light.async_turn_on(**{ATTR_COLOR_TEMP_KELVIN: 2700})
+            await asyncio.sleep(delay * 3 + 0.2)
+            self.assertEqual(self.mock_device.ignore_cmds, [])
+            self.assertEqual(main_light.color_temp_kelvin, 4000)
+            await coord.async_shutdown_tasks()
+
+    async def test_wifi_status_replies_do_not_override_newer_commands(self) -> None:
+        """Late or missed status replies never flip the state HA shows after a command."""
+        from homeassistant.config_entries import ConfigEntry
+        from homeassistant.core import HomeAssistant
+
+        from custom_components.govee_h60a6_local.coordinator import GoveeH60A6Coordinator
+        from custom_components.govee_h60a6_local.transport import GoveeH60A6Client
+
+        client = GoveeH60A6Client(
+            host="127.0.0.1",
+            hub=self.hub,
+            transport_mode="wifi_only",
+            command_delay_ms=0,
+            lan_timeout=0.3,
+        )
+        coord = GoveeH60A6Coordinator(
+            HomeAssistant(), ConfigEntry(entry_id="late", data={}), client, scenes={}
+        )
+        await coord.async_request_refresh()
+        await coord.async_turn_on(brightness_pct=40, color_temp_kelvin=2700)
+        await coord.async_set_center(is_on=False)
+        await asyncio.sleep(0.05)
+
+        for turn_on in (False, True):
+            self.mock_device.reply_delay = 0.15
+            poll = asyncio.create_task(coord.async_request_refresh())
+            await asyncio.sleep(0.02)
+            if turn_on:
+                await coord.async_set_ring(is_on=True, brightness_pct=20)
+            else:
+                await coord.async_turn_off()
+            self.mock_device.reply_delay = 0.0
+            await poll
+            self.assertEqual(coord.state.is_on, turn_on)
+            self.assertFalse(coord.state.segments[12].is_on)
+            self.assertEqual(coord.zone_stream.active, turn_on)
+            await asyncio.sleep(0.05)
+            self.assertEqual(coord.state.is_on, turn_on)
+
+        # One missed poll, then a command that sends nothing, must not mark it unavailable
+        await coord.async_turn_off()
+        await asyncio.sleep(0.05)
+        self.mock_device.ignore_cmds = ["devStatus"]
+        await coord.async_request_refresh()
+        await coord.async_set_center(is_on=False)
+        self.assertTrue(coord.state.available)
         await coord.async_shutdown_tasks()
 
     async def test_port_in_use_falls_back_to_wifi_send_only(self) -> None:

@@ -742,24 +742,11 @@ class GoveeH60A6Client:
             self.active_transport = "wifi_send_only"
             return None
 
-        host = self.host
-        hub = self.hub
-
-        async def _paced_send(payload: bytes) -> None:
-            # Queue/pace the poll with commands; the reply wait happens outside the lock
-            async with self._cmd_lock:
-                await self._pace_wifi()
-                _LOGGER.debug("Wi-Fi -> %s: devStatus", host)
-                hub.send_command(host, payload)
-
         try:
-            status = await hub.async_query_status(
-                host, timeout=self.lan_timeout, send=_paced_send
-            )
+            status = await self._async_query_wifi_status(self.lan_timeout)
             self._wifi_healthy = True
             self._consecutive_wifi_failures = 0
             self.active_transport = "wifi"
-            _LOGGER.debug("Wi-Fi <- %s: %s", host, status)
             return status
         except Exception as err:
             self._consecutive_wifi_failures += 1
@@ -777,6 +764,37 @@ class GoveeH60A6Client:
             raise GoveeTransportError(
                 f"Failed to query devStatus from {self.host}: {err}"
             ) from err
+
+    async def _async_query_wifi_status(self, timeout: float) -> GoveeDeviceStatus:
+        host = self.host
+        hub = self.hub
+        assert host is not None and hub is not None
+
+        async def _paced_send(payload: bytes) -> None:
+            # Queue/pace the poll with commands; the reply wait happens outside the lock
+            async with self._cmd_lock:
+                await self._pace_wifi()
+                _LOGGER.debug("Wi-Fi -> %s: devStatus", host)
+                hub.send_command(host, payload)
+
+        status = await hub.async_query_status(host, timeout=timeout, send=_paced_send)
+        _LOGGER.debug("Wi-Fi <- %s: %s", host, status)
+        return status
+
+    @property
+    def can_query_status(self) -> bool:
+        """Whether the light's `devStatus` replies can be received over Wi-Fi."""
+        return self.wifi_enabled and self.hub is not None and self.hub.receive_enabled
+
+    async def async_probe_status(self, timeout: float) -> GoveeDeviceStatus | None:
+        """Query `devStatus` once; None if unanswered. Doesn't affect transport health."""
+        if not self.can_query_status:
+            return None
+        try:
+            return await self._async_query_wifi_status(timeout)
+        except (TimeoutError, GoveeTransportError) as err:
+            _LOGGER.debug("Wi-Fi status check of %s got no reply: %s", self.host, err)
+            return None
 
     async def async_get_ble_status(self, timeout: float = 3.0) -> GoveeBleStatus | None:
         """Query full H60A6 status (power, brightness, Kelvin, scene, segments) over BLE."""
